@@ -1,0 +1,33 @@
+[package]
+name = "coseva_macros"
+description = "Derive macros for coseva typed row decoding and encoding."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme = "README.md"
+documentation = "https://docs.rs/coseva_macros"
+keywords = ["csv", "derive", "macro"]
+categories = ["encoding"]
+exclude = ["/benchmarks/", "/tests/__fuzz__/"]
+
+[lib]
+proc-macro = true
+
+[dependencies]
+coseva_macros_impl.workspace = true
+syn.workspace = true
+
+[dev-dependencies]
+# Integration tests drive the real proc-macro entry points against a
+# real `coseva`, which depends back on this crate. Cargo allows this cycle
+# because it runs only through dev-dependencies.
+bytesbuf.workspace = true
+coseva = { workspace = true, features = ["std", "derive"] }
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true

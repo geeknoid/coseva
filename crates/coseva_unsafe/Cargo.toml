@@ -1,0 +1,23 @@
+[package]
+name = "coseva_unsafe"
+description = "Internal SIMD and raw-memory building blocks of coseva. Not for direct use."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme = "README.md"
+documentation = "https://docs.rs/coseva_unsafe"
+keywords = ["csv", "simd"]
+categories = ["parser-implementations"]
+
+[features]
+default = ["std"]
+std = []
+benchmarking = []
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true

@@ -1,0 +1,39 @@
+[package]
+name = "coseva_macros_impl"
+description = "Implementation of the derive macros for coseva typed row decoding and encoding."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme = "README.md"
+documentation = "https://docs.rs/coseva_macros_impl"
+keywords = ["csv", "derive", "macro"]
+categories = ["encoding", "development-tools::procedural-macro-helpers"]
+exclude = ["/benchmarks/", "/tests/__fuzz__/"]
+
+[dependencies]
+proc-macro2.workspace = true
+quote.workspace = true
+syn = { workspace = true, features = ["visit-mut"] }
+
+[dev-dependencies]
+bolero.workspace = true
+insta.workspace = true
+prettyplease.workspace = true
+proc-macro2 = { workspace = true, features = ["span-locations"] }
+syn = { workspace = true, features = ["full"] }
+# The renamed-crate integration test proves the derive's absolute `::coseva::…` paths
+# resolve when a downstream crate imports `coseva` under a different package
+# name. It has to live here rather than in `coseva_macros`, because Cargo
+# forbids depending on the same package (`coseva`) twice under two names in one
+# crate, and `coseva_macros` already has a plain `coseva` dev-dependency. This
+# crate has no other `coseva` dependency, so the alias is unambiguous. The
+# dev-dependency cycle back through `coseva` is allowed because it is dev-only.
+renamed_coseva = { workspace = true, features = ["std", "derive"] }
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true

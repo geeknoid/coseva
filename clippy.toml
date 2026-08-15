@@ -1,0 +1,5 @@
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-unwrap-in-tests = true
+allow-useless-vec-in-tests = true
+semicolon-outside-block-ignore-multiline = true
