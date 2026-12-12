@@ -1,6 +1,9 @@
 //! Format-parameter accessors, resolved statically or from the dialect.
 
 use super::*;
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[cfg(test)]
+mod remediation_tests;
 
 impl Engine {
     // ── Compile-time format accessors ───────────────────────────────────────
@@ -305,6 +308,7 @@ impl Engine {
                 .limits
                 .max_record_bytes
                 .min(self.limits.max_field_bytes)
+            // #[gamma::skip(logical.or_remove_left, reason = "the delimiter count is at most the byte length, so the left alternative implies the right")]
             && (prefix.len() < self.limits.max_fields
                 || count1(self.dialect.delimiter, prefix) < self.limits.max_fields)
     }

@@ -8,6 +8,16 @@
 
 use core::ops::ControlFlow;
 
+#[cfg(all(
+    test,
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "neon"
+))]
+std::thread_local! {
+    static NEON_MASK_COMPARISONS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
 #[cfg(target_arch = "x86")]
 use core::arch::x86::{
     __m128i, __m256i, _mm_clmulepi64_si128, _mm_set_epi64x, _mm_set1_epi8, _mm256_cmpeq_epi8,
@@ -193,7 +203,13 @@ fn scan_blocks<S, B>(
     let (blocks, tail) = input.as_chunks::<QUOTE_BLOCK_BYTES>();
     for (index, block) in blocks.iter().enumerate() {
         let [quotes, endings, line_feeds] = classify(block);
-        if quotes == 0 && carry == 0 {
+        // #[gamma::skip(cond.always_false, reason = "with quotes and carry both zero, prefix_xor(0) XOR 0 yields the same zero inside mask")]
+        if quotes == 0
+            && carry == {
+                // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "carry is zero or u64::MAX, never one; disabling the quote-free shortcut only computes prefix_xor(0) XOR 0, the identical zero inside mask, with the same visitor calls and state")]
+                0
+            }
+        {
             state = visit(
                 state,
                 &QuoteBlock {
@@ -224,6 +240,7 @@ fn scan_blocks<S, B>(
     if !tail.is_empty() {
         // The padding is zero, which a zero quote or ending would match, so
         // every mask is cut back to the bytes that are really there.
+        // #[gamma::skip(literal.int_increment, reason = "all classifier masks are ANDed with valid, so tail padding bits are discarded before use")]
         let mut padded = [0; QUOTE_BLOCK_BYTES];
         padded[..tail.len()].copy_from_slice(tail);
         let valid = u64::MAX >> (QUOTE_BLOCK_BYTES - tail.len());
@@ -275,6 +292,7 @@ fn masks_scalar(block: &[u8; QUOTE_BLOCK_BYTES], quote: u8, ending: u8) -> [u64;
     block
         .iter()
         .rev()
+        // #[gamma::skip(literal.int_increment, reason = "exactly 64 one-bit shifts discard every bit of each initial u64 accumulator")]
         .fold([0; 3], |[quotes, endings, line_feeds], &byte| {
             [
                 (quotes << 1) | u64::from(byte == quote),
@@ -464,7 +482,9 @@ fn summarize_segment_portable(input: &[u8], quote: u8, ending: u8) -> SegmentSum
         false,
         SegmentSummary::default(),
         |mut summary, block| {
-            let line_feeds_mask = if newline_ending {
+            let line_feeds_mask = if
+            // #[gamma::skip(cond.always_false, tag = "equivalent", reason = "When the ending is LF, the classifier returns identical endings and line_feeds masks; selecting either performs the same mask operations")]
+            newline_ending {
                 block.endings
             } else {
                 block.line_feeds
@@ -488,7 +508,9 @@ fn summarize_segment_portable(input: &[u8], quote: u8, ending: u8) -> SegmentSum
             }
             let lf_count = u64::from(line_feeds_mask.count_ones());
             summary.line_feeds += lf_count;
-            if !newline_ending {
+            if
+            // #[gamma::skip(cond.always_true, tag = "equivalent", reason = "For LF endings this bounded scalar counter is overwritten by line_feeds below; it neither changes scan work nor escapes through the visitor")]
+            !newline_ending {
                 summary.endings += u64::from(block.endings.count_ones());
             }
             summary.unquoted += u64::from(unquoted.count_ones());
@@ -852,7 +874,11 @@ pub(crate) fn byte_masks_neon<const N: usize>(
         let weights = vld1q_u8(WEIGHTS.as_ptr());
         needles.map(|needle| {
             let needle = vdupq_n_u8(needle);
-            let weigh = |lane| vandq_u8(vceqq_u8(lane, needle), weights);
+            let weigh = |lane| {
+                #[cfg(test)]
+                NEON_MASK_COMPARISONS.with(|count| count.set(count.get() + 1));
+                vandq_u8(vceqq_u8(lane, needle), weights)
+            };
             // Three rounds of pairwise sums fold each 8-byte run of weights
             // into one mask byte, in lane order.
             let low = vpaddq_u8(weigh(bytes.0), weigh(bytes.1));
@@ -863,6 +889,11 @@ pub(crate) fn byte_masks_neon<const N: usize>(
         })
     }
 }
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[cfg(test)]
+#[path = "quote_scan_tests.rs"]
+mod focused_tests;
 
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[cfg(test)]

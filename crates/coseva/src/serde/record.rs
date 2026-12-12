@@ -98,6 +98,7 @@ where
 pub(crate) fn deserialize_record<'de, T: ::serde::Deserialize<'de>>(
     record: &Record<'de>,
 ) -> Result<T, Error> {
+    // #[gamma::skip(cond.always_true, tag = "equivalent", reason = "a parser-produced record without NULL awareness has no marked NULL spans; its all-false flags and NoNulls supply identical field values without allocation or side effects")]
     if record.null_aware {
         T::deserialize(CsvDeserializer::new_null_aware(
             record.iter(),

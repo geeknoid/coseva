@@ -21,6 +21,30 @@ use core::fmt::{self, Debug, Formatter};
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use core::mem;
 
+#[cfg(test)]
+std::thread_local! {
+    static LITERAL_WORK: core::cell::Cell<(usize, usize)> = const {
+        core::cell::Cell::new((0, 0))
+    };
+    static PLAIN_SCAN_BYTES: core::cell::Cell<usize> = const {
+        core::cell::Cell::new(0)
+    };
+    static TWO_WAY_COMPARISONS: core::cell::Cell<usize> = const {
+        core::cell::Cell::new(0)
+    };
+    static SUFFIX_COMPARISONS: core::cell::Cell<usize> = const {
+        core::cell::Cell::new(0)
+    };
+}
+
+#[cfg(test)]
+fn record_literal_verification() {
+    LITERAL_WORK.with(|work| {
+        let (verifications, factorizations) = work.get();
+        work.set((verifications + 1, factorizations));
+    });
+}
+
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 const AVX2_BLOCK_BYTES: usize = 32;
 #[cfg(target_arch = "x86_64")]
@@ -113,6 +137,7 @@ impl StructuralBlock<'_> {
     pub fn next_offset(&mut self) -> Option<usize> {
         if self.mask == 0 {
             // gamma::skip(option.none_to_some, reason = "mutation causes non-termination or unbounded resource use")
+            // #[gamma::skip(option.none_to_some, reason = "interrupted campaign: timeout or out of memory")]
             return None;
         }
         let relative = self.mask.trailing_zeros() as usize;
@@ -121,6 +146,9 @@ impl StructuralBlock<'_> {
         // gamma::skip(arith.sub_to_add, reason = "mutation causes non-termination or unbounded resource use")
         // gamma::skip(arith.sub_to_div, reason = "mutation causes non-termination or unbounded resource use")
         // gamma::skip(literal.int_decrement, reason = "mutation causes non-termination or unbounded resource use")
+        // #[gamma::skip(assign.and_to_or, stmt.delete_assign, reason = "interrupted campaign: timeout or out of memory")]
+        // #[gamma::skip(arith.sub_to_add, arith.sub_to_div, reason = "interrupted campaign: timeout or out of memory")]
+        // #[gamma::skip(literal.int_decrement, reason = "interrupted campaign: timeout or out of memory")]
         self.mask &= self.mask - 1;
         Some(self.start + relative)
     }
@@ -205,7 +233,9 @@ impl<'input> StructuralBlocks<'input> {
             target_arch = "x86_64",
             all(target_arch = "aarch64", target_feature = "neon")
         ))]
-        if block_len == STRUCTURAL_BLOCK_BYTES
+        if
+        // #[gamma::skip(relational.eq_to_ne, tag = "equivalent", reason = "the iterator supplies block_len as remaining length capped at 32; a partial input cannot pass split_first_chunk, and scalar classification of a full block produces the identical mask without allocation or state changes")]
+        block_len == STRUCTURAL_BLOCK_BYTES
             && let Some((block, _)) = remaining.split_first_chunk::<STRUCTURAL_BLOCK_BYTES>()
         {
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -215,7 +245,14 @@ impl<'input> StructuralBlocks<'input> {
             }
             #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
             {
-                return block_mask_neon::<3>(block, self.first, self.second, self.third, 0);
+                return block_mask_neon::<3>(
+                    block,
+                    self.first,
+                    self.second,
+                    self.third,
+                    // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "NEEDLES is three, so the fourth pure constant argument never participates in a comparison or mask")]
+                    0,
+                );
             }
         }
         scalar_block_mask(&remaining[..block_len], self.first, self.second, self.third)
@@ -252,15 +289,19 @@ impl<'input> Iterator for StructuralBlocks<'input> {
         while
         // gamma::skip(relational.lt_to_le, reason = "mutation causes non-termination or unbounded resource use")
         // gamma::skip(cond.negate, reason = "mutation causes non-termination or unbounded resource use")
+        // #[gamma::skip(cond.negate, relational.lt_to_le, reason = "interrupted campaign: timeout or out of memory")]
         self.next_block < self.input.len() {
             let start = self.next_block;
             // gamma::skip(expr.increment, reason = "mutation causes non-termination or unbounded resource use")
-            let remaining = &self.input[start..];
+            let remaining = &self.input[
+            // #[gamma::skip(expr.increment, reason = "interrupted campaign: timeout or out of memory")]
+            start..];
             let block_len = remaining.len().min(STRUCTURAL_BLOCK_BYTES);
             let mut mask = self.block_mask(remaining, block_len);
             // gamma::skip(stmt.delete_assign, reason = "mutation causes non-termination or unbounded resource use")
             // gamma::skip(arith.add_to_mul, reason = "mutation causes non-termination or unbounded resource use")
             // gamma::skip(assign_value.default, reason = "mutation causes non-termination or unbounded resource use")
+            // #[gamma::skip(stmt.delete_assign, reason = "interrupted campaign: timeout or out of memory")]
             self.next_block = start + block_len;
             let skipped = self.skip_below.saturating_sub(start);
             debug_assert!(
@@ -434,7 +475,15 @@ fn scalar_block_mask(input: &[u8], first: u8, second: u8, third: u8) -> u32 {
 /// Locates the first byte equal to `first`.
 #[inline]
 pub fn find1(first: u8, input: &[u8]) -> Option<usize> {
-    find::<1>(input, first, 0, 0, 0)
+    find::<1>(
+        input, first,
+        // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "NEEDLES is one, so this pure constant argument is ignored by every search kernel")]
+        0,
+        // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "NEEDLES is one, so this pure constant argument is ignored by every search kernel")]
+        0,
+        // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "NEEDLES is one, so this pure constant argument is ignored by every search kernel")]
+        0,
+    )
 }
 
 /// Find the first occurrence of a multi-byte literal.
@@ -527,7 +576,8 @@ fn rare_byte_offset(needle: &[u8]) -> usize {
         return 0;
     };
     let final_rank = BYTE_RANK[usize::from(last)];
-    let mut rarest = needle.len() - 1;
+    // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "a positive rank improvement is required to return rarest, and that improvement necessarily overwrites its initializer; otherwise the unchanged final-byte offset is returned")]
+    let mut rarest = 0;
     let mut rank = final_rank;
     for (offset, &byte) in needle.iter().enumerate().rev() {
         if BYTE_RANK[usize::from(byte)] < rank {
@@ -620,18 +670,24 @@ fn find_short(needle: &[u8], anchor: usize, input: &[u8]) -> Option<usize> {
 
     // Short haystack (< 16 candidate positions): tight unchecked pointer scan
     // avoids out-of-line `find1` calls and slice bounds checks.
-    if count < 32 {
+    if
+    // #[gamma::skip(cond.always_false, cond.always_true, cond.negate, relational.lt_to_gt, relational.lt_to_le, literal.int_decrement, literal.int_increment, literal.int_to_one, literal.int_to_zero, tag = "equivalent", reason = "both branches enumerate every anchor-matching candidate in order, verify the same bounded slices, and return the same first match without allocation or different verification counts")]
+    count < 32 {
         // SAFETY: `count = input.len() - nlen + 1`, so for all `i < count`,
         // `i + anchor < input.len()` and `i + nlen <= input.len()`.
         unsafe {
             let cand_ptr = ptr.add(anchor);
             let mut i = 0usize;
             while i < count {
+                #[cfg(test)]
+                assert!(i <= input.len() - nlen, "candidate exceeds readable input");
                 if *cand_ptr.add(i) == target
                     && short_bytes_eq(core::slice::from_raw_parts(ptr.add(i), nlen), needle)
                 {
                     return Some(i);
                 }
+                // #[gamma::skip(stmt.delete_assign, reason = "interrupted campaign: timeout or out of memory")]
+                // #[gamma::skip(literal.int_decrement, reason = "interrupted campaign: timeout or out of memory")]
                 i += 1;
             }
         }
@@ -648,6 +704,8 @@ fn find_short(needle: &[u8], anchor: usize, input: &[u8]) -> Option<usize> {
         if short_bytes_eq(&input[start..start + nlen], needle) {
             return Some(start);
         }
+        // #[gamma::skip(assign.add_to_sub, stmt.delete_assign, reason = "interrupted campaign: timeout or out of memory")]
+        // #[gamma::skip(literal.int_decrement, reason = "interrupted campaign: timeout or out of memory")]
         at += 1;
     }
     None
@@ -957,16 +1015,22 @@ fn find_short_avx2(needle: &[u8], anchor: usize, input: &[u8]) -> Option<usize> 
     reason = "inlining eliminates out-of-line calls on short predicate comparisons"
 )]
 pub fn bytes_eq(left: &[u8], right: &[u8]) -> bool {
+    #[cfg(test)]
+    record_literal_verification();
     let len = left.len();
     if len != right.len() {
         return false;
     }
     let lp = left.as_ptr();
     let rp = right.as_ptr();
-    if len <= 16 {
+    if
+    // #[gamma::skip(cond.always_false, relational.le_to_lt, literal.int_decrement, literal.int_to_one, literal.int_to_zero, tag = "equivalent", reason = "the cold equality kernel also accepts short slices and compares all bytes; changing dispatch preserves equality, verification count, and allocation")]
+    len <= 16 {
         // SAFETY: `left.len() == right.len() == len`; all unaligned reads stay within `0..len`.
         unsafe {
-            if len >= 8 {
+            if
+            // #[gamma::skip(relational.ge_to_gt, literal.int_increment, tag = "equivalent", reason = "length eight can use the first and last four-byte loads instead, which cover the identical complete slice without allocation or different verification counts")]
+            len >= 8 {
                 return lp.cast::<u64>().read_unaligned() == rp.cast::<u64>().read_unaligned()
                     && lp.add(len - 8).cast::<u64>().read_unaligned()
                         == rp.add(len - 8).cast::<u64>().read_unaligned();
@@ -999,6 +1063,9 @@ fn bytes_eq_long(left: &[u8], right: &[u8]) -> bool {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     {
         let len = left.len();
+        if len <= 16 {
+            return left == right;
+        }
         if len <= 32 {
             use core::arch::x86_64::{_mm_setzero_si128, _mm_xor_si128};
             let lp = left.as_ptr();
@@ -1021,6 +1088,8 @@ fn bytes_eq_long(left: &[u8], right: &[u8]) -> bool {
 /// out-of-line `bcmp` call on every candidate confirmation.
 #[inline]
 fn short_bytes_eq(left: &[u8], right: &[u8]) -> bool {
+    #[cfg(test)]
+    record_literal_verification();
     debug_assert_eq!(left.len(), right.len());
     let len = right.len();
     let lp = left.as_ptr();
@@ -1028,10 +1097,14 @@ fn short_bytes_eq(left: &[u8], right: &[u8]) -> bool {
     // SAFETY: `left.len() == right.len() == len`; all unaligned reads stay within `0..len`.
     unsafe {
         if len >= 4 {
-            if len == 4 {
+            if
+            // #[gamma::skip(cond.always_false, literal.int_decrement, literal.int_to_one, literal.int_to_zero, tag = "equivalent", reason = "the outer guard excludes lengths below four; omitting its four-byte shortcut compares the same word twice with identical equality, verification count, and allocation")]
+            len == 4 {
                 return lp.cast::<u32>().read_unaligned() == rp.cast::<u32>().read_unaligned();
             }
-            if len <= 8 {
+            if
+            // #[gamma::skip(cond.always_false, relational.le_to_lt, literal.int_decrement, literal.int_to_one, literal.int_to_zero, tag = "equivalent", reason = "the bounded scalar fallback compares every byte; excluded lengths retain identical equality, verification count, and allocation")]
+            len <= 8 {
                 return lp.cast::<u32>().read_unaligned() == rp.cast::<u32>().read_unaligned()
                     && lp.add(len - 4).cast::<u32>().read_unaligned()
                         == rp.add(len - 4).cast::<u32>().read_unaligned();
@@ -1049,6 +1122,7 @@ fn short_bytes_eq(left: &[u8], right: &[u8]) -> bool {
         if unsafe { *lp.add(index) != *rp.add(index) } {
             return false;
         }
+        // #[gamma::skip(literal.int_decrement, stmt.delete_assign, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
         index += 1;
     }
     true
@@ -1067,6 +1141,11 @@ struct TwoWay {
 
 impl TwoWay {
     fn with_anchor(needle: &[u8], anchor: usize) -> Self {
+        #[cfg(test)]
+        LITERAL_WORK.with(|work| {
+            let (verifications, factorizations) = work.get();
+            work.set((verifications, factorizations + 1));
+        });
         debug_assert!(
             needle.len() >= 2,
             "the two-way factorization needs a needle of at least two bytes"
@@ -1074,7 +1153,9 @@ impl TwoWay {
 
         let ascending_suffix = maximal_suffix(needle, false);
         let descending_suffix = maximal_suffix(needle, true);
-        let (crit_pos, crit_period) = if ascending_suffix.0 > descending_suffix.0 {
+        let (crit_pos, crit_period) = if
+        // #[gamma::skip(relational.gt_to_ge, tag = "equivalent", reason = "equal maximal-suffix positions in both byte orders require a uniform needle, for which both factorizations are (0, 1)")]
+        ascending_suffix.0 > descending_suffix.0 {
             ascending_suffix
         } else {
             descending_suffix
@@ -1113,6 +1194,8 @@ impl TwoWay {
         let candidates_end = last_start + anchor + 1;
         let mut base = 0;
         let mut memory = 0;
+        #[cfg(test)]
+        let mut comparisons = 0_usize;
 
         loop {
             if base > last_start {
@@ -1124,27 +1207,54 @@ impl TwoWay {
                 memory = 0;
             }
 
-            let mut i = if short_period {
+            let mut i = if
+            // #[gamma::skip(cond.always_true, tag = "equivalent", reason = "when short_period is false, memory remains zero, so max(crit_pos, memory) equals crit_pos without changing comparisons")]
+            short_period {
                 crit_pos.max(memory)
             } else {
                 crit_pos
             };
-            while i < needle.len() && needle[i] == input[base + i] {
+            while i < needle.len() {
+                #[cfg(test)]
+                {
+                    comparisons += 1;
+                    assert!(
+                        comparisons <= input.len().saturating_mul(4),
+                        "two-way comparison budget exceeded"
+                    );
+                    TWO_WAY_COMPARISONS.with(|count| count.set(count.get() + 1));
+                }
+                if needle[i] != input[base + i] {
+                    break;
+                }
                 i += 1;
             }
             if i < needle.len() {
                 base += i - crit_pos + 1;
-                if short_period {
+                if
+                // #[gamma::skip(cond.always_true, tag = "equivalent", reason = "when short_period is false, memory is already zero and resetting it is an identity")]
+                short_period {
                     memory = 0;
                 }
                 continue;
             }
 
-            let back_limit = if short_period { memory } else { 0 };
+            let back_limit = if
+            // #[gamma::skip(cond.always_true, tag = "equivalent", reason = "when short_period is false, memory remains zero, so selecting memory instead of zero preserves the exact backward comparisons")]
+            short_period { memory } else { 0 };
             let mut mismatch = false;
             let mut j = crit_pos;
             while j > back_limit {
                 j -= 1;
+                #[cfg(test)]
+                {
+                    comparisons += 1;
+                    assert!(
+                        comparisons <= input.len().saturating_mul(4),
+                        "two-way comparison budget exceeded"
+                    );
+                    TWO_WAY_COMPARISONS.with(|count| count.set(count.get() + 1));
+                }
                 if needle[j] != input[base + j] {
                     mismatch = true;
                     break;
@@ -1154,10 +1264,38 @@ impl TwoWay {
                 return Some(base);
             }
             base += period;
-            if short_period {
+            if
+            // #[gamma::skip(cond.always_true, tag = "equivalent", reason = "when short_period is false, every use of memory selects its other branch, so storing unused local memory changes no result or comparison")]
+            short_period {
                 memory = needle.len() - period;
             }
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LiteralSearchPlan {
+    Single,
+    Word2,
+    Word4,
+    Word8,
+    Scalar,
+    Wide,
+}
+
+#[inline]
+fn literal_search_plan(needle_len: usize, candidates: usize) -> LiteralSearchPlan {
+    if candidates == 1 {
+        LiteralSearchPlan::Single
+    } else if candidates < 16 {
+        match needle_len {
+            2 => LiteralSearchPlan::Word2,
+            4 => LiteralSearchPlan::Word4,
+            8 => LiteralSearchPlan::Word8,
+            _ => LiteralSearchPlan::Scalar,
+        }
+    } else {
+        LiteralSearchPlan::Wide
     }
 }
 
@@ -1209,7 +1347,6 @@ impl Literal {
     #[must_use]
     #[inline]
     pub fn find(&self, input: &[u8]) -> Option<usize> {
-        const SHORT_CANDIDATE_COUNT: usize = 16;
         let nlen = self.bytes.len();
         if nlen > input.len() {
             return None;
@@ -1223,62 +1360,84 @@ impl Literal {
         }
         let count = input.len() - nlen + 1;
         let ptr = input.as_ptr();
-        if count == 1 {
-            return bytes_eq(input, &self.bytes).then_some(0);
-        }
         let anchor = self.anchor;
         let target = self.anchor_byte;
-        if count < SHORT_CANDIDATE_COUNT {
-            // SAFETY: `count = input.len() - nlen + 1`, so for every `i < count`,
-            // `i + anchor < input.len()` and `i + nlen <= input.len()`.
-            unsafe {
-                if nlen == 4 {
+        // SAFETY: word plans select their exact needle width, and each candidate
+        // fits in the input because `count = input.len() - nlen + 1`.
+        unsafe {
+            match literal_search_plan(nlen, count) {
+                LiteralSearchPlan::Single => bytes_eq(input, &self.bytes).then_some(0),
+                LiteralSearchPlan::Wide => self.find_wide(input, count),
+                LiteralSearchPlan::Word4 => {
+                    #[cfg(test)]
+                    assert_eq!(nlen, 4, "word plan must match its readable needle width");
                     let needle_word = self.bytes.as_ptr().cast::<u32>().read_unaligned();
                     let mut i = 0usize;
                     while i < count {
+                        #[cfg(test)]
+                        assert!(i <= input.len() - nlen, "candidate exceeds readable input");
                         if ptr.add(i).cast::<u32>().read_unaligned() == needle_word {
                             return Some(i);
                         }
+                        // #[gamma::skip(stmt.delete_assign, reason = "interrupted campaign: timeout or out of memory")]
+                        // #[gamma::skip(literal.int_decrement, reason = "interrupted campaign: timeout or out of memory")]
                         i += 1;
                     }
-                    return None;
+                    None
                 }
-                if nlen == 2 {
+                LiteralSearchPlan::Word2 => {
+                    #[cfg(test)]
+                    assert_eq!(nlen, 2, "word plan must match its readable needle width");
                     let needle_word = self.bytes.as_ptr().cast::<u16>().read_unaligned();
                     let mut i = 0usize;
                     while i < count {
+                        #[cfg(test)]
+                        assert!(i <= input.len() - nlen, "candidate exceeds readable input");
                         if ptr.add(i).cast::<u16>().read_unaligned() == needle_word {
                             return Some(i);
                         }
+                        // #[gamma::skip(stmt.delete_assign, reason = "interrupted campaign: timeout or out of memory")]
+                        // #[gamma::skip(literal.int_decrement, reason = "interrupted campaign: timeout or out of memory")]
                         i += 1;
                     }
-                    return None;
+                    None
                 }
-                if nlen == 8 {
+                LiteralSearchPlan::Word8 => {
+                    #[cfg(test)]
+                    assert_eq!(nlen, 8, "word plan must match its readable needle width");
                     let needle_word = self.bytes.as_ptr().cast::<u64>().read_unaligned();
                     let mut i = 0usize;
                     while i < count {
+                        #[cfg(test)]
+                        assert!(i <= input.len() - nlen, "candidate exceeds readable input");
                         if ptr.add(i).cast::<u64>().read_unaligned() == needle_word {
                             return Some(i);
                         }
+                        // #[gamma::skip(stmt.delete_assign, reason = "interrupted campaign: timeout or out of memory")]
+                        // #[gamma::skip(literal.int_decrement, reason = "interrupted campaign: timeout or out of memory")]
                         i += 1;
                     }
-                    return None;
+                    None
                 }
-                let cand_ptr = ptr.add(anchor);
-                let mut i = 0usize;
-                while i < count {
-                    if *cand_ptr.add(i) == target
-                        && bytes_eq(core::slice::from_raw_parts(ptr.add(i), nlen), &self.bytes)
-                    {
-                        return Some(i);
+                LiteralSearchPlan::Scalar => {
+                    let cand_ptr = ptr.add(anchor);
+                    let mut i = 0usize;
+                    while i < count {
+                        #[cfg(test)]
+                        assert!(i <= input.len() - nlen, "candidate exceeds readable input");
+                        if *cand_ptr.add(i) == target
+                            && bytes_eq(core::slice::from_raw_parts(ptr.add(i), nlen), &self.bytes)
+                        {
+                            return Some(i);
+                        }
+                        // #[gamma::skip(stmt.delete_assign, reason = "interrupted campaign: timeout or out of memory")]
+                        // #[gamma::skip(literal.int_decrement, reason = "interrupted campaign: timeout or out of memory")]
+                        i += 1;
                     }
-                    i += 1;
+                    None
                 }
             }
-            return None;
         }
-        self.find_wide(input, count)
     }
 
     /// Finds the first occurrence of `self` in `input` while simultaneously
@@ -1577,17 +1736,23 @@ impl Debug for Literal {
 }
 
 fn maximal_suffix(needle: &[u8], reverse_order: bool) -> (usize, usize) {
+    #[cfg(test)]
+    let mut comparisons = 0_usize;
     let mut pos = 0;
     let mut candidate = 1;
     let mut offset = 0;
-    // Starting `period` at 2 is an equivalent mutant. Both starts reach the
-    // same state at the first byte that differs from `needle[0]`, so only a
-    // needle of one repeated byte gets a different period. That needle has
-    // critical position 0, so a full match of the right half returns at once
-    // and the period is never used.
     let mut period = 1;
 
     while let Some(&next) = needle.get(candidate + offset) {
+        #[cfg(test)]
+        {
+            comparisons += 1;
+            assert!(
+                comparisons <= needle.len().saturating_mul(4),
+                "maximal-suffix comparison budget exceeded"
+            );
+            SUFFIX_COMPARISONS.with(|count| count.set(count.get() + 1));
+        }
         let current = needle[pos + offset];
         let candidate_is_smaller = if reverse_order {
             next > current
@@ -1619,7 +1784,10 @@ fn maximal_suffix(needle: &[u8], reverse_order: bool) -> (usize, usize) {
 ///
 /// Used to locate the start of the record containing a candidate hit.
 pub fn rfind1(needle: u8, input: &[u8]) -> Option<usize> {
-    let tail = input.len().saturating_sub(16);
+    let tail = input.len().saturating_sub(
+        // #[gamma::skip(literal.int_decrement, literal.int_increment, literal.int_to_one, literal.int_to_zero, tag = "equivalent", reason = "any probe length partitions the input into disjoint suffix and prefix searches in reverse order, returning the same last match without allocation or state changes")]
+        16,
+    );
     if let Some(at) = input[tail..].iter().rposition(|&byte| byte == needle) {
         return Some(tail + at);
     }
@@ -1631,7 +1799,15 @@ pub fn rfind1(needle: u8, input: &[u8]) -> Option<usize> {
     }
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     return rfind1_blocks(needle, input, |block| {
-        block_mask_neon::<1>(block, needle, 0, 0, 0)
+        block_mask_neon::<1>(
+            block, needle,
+            // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "NEEDLES is one, so this pure constant argument never participates in a comparison or mask")]
+            0,
+            // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "NEEDLES is one, so this pure constant argument never participates in a comparison or mask")]
+            0,
+            // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "NEEDLES is one, so this pure constant argument never participates in a comparison or mask")]
+            0,
+        )
     });
     #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
     return input.iter().rposition(|&byte| byte == needle);
@@ -1669,7 +1845,9 @@ fn rfind1_blocks(
 
 #[inline]
 pub fn count1(needle: u8, input: &[u8]) -> usize {
-    if input.len() < STRUCTURAL_BLOCK_BYTES {
+    if
+    // #[gamma::skip(cond.always_false, cond.always_true, cond.negate, relational.lt_to_gt, relational.lt_to_le, tag = "equivalent", reason = "all selected counting kernels accept every input length, partition bytes into complete blocks and scalar tails, and count each match once without allocation or observable state changes")]
+    input.len() < STRUCTURAL_BLOCK_BYTES {
         return count1_scalar(needle, input);
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -1698,7 +1876,17 @@ fn count1_portable(needle: u8, input: &[u8]) -> usize {
 fn count1_neon(needle: u8, input: &[u8]) -> usize {
     let (blocks, tail) = input.as_chunks::<NEON_BLOCK_BYTES>();
     let count = blocks.iter().fold(0, |count, block| {
-        count + block_mask_neon::<1>(block, needle, 0, 0, 0).count_ones() as usize
+        count
+            + block_mask_neon::<1>(
+                block, needle,
+                // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "NEEDLES is one, so this pure constant argument never participates in a comparison or mask")]
+                0,
+                // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "NEEDLES is one, so this pure constant argument never participates in a comparison or mask")]
+                0,
+                // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "NEEDLES is one, so this pure constant argument never participates in a comparison or mask")]
+                0,
+            )
+            .count_ones() as usize
     });
     count + count1_scalar(needle, tail)
 }
@@ -1798,10 +1986,18 @@ pub fn count3(first: u8, second: u8, third: u8, input: &[u8]) -> usize {
         return unsafe { count3_avx2(first, second, third, input) };
     }
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-    if input.len() >= NEON_BLOCK_BYTES {
+    if
+    // #[gamma::skip(cond.always_false, cond.always_true, cond.negate, relational.ge_to_gt, relational.ge_to_le, tag = "equivalent", reason = "the NEON path counts disjoint complete blocks then its scalar tail; the scalar path counts the same byte membership once, with no allocation or state changes at any length")]
+    input.len() >= NEON_BLOCK_BYTES {
         let (blocks, tail) = input.as_chunks::<NEON_BLOCK_BYTES>();
         let count = blocks.iter().fold(0, |count, block| {
-            count + block_mask_neon::<3>(block, first, second, third, 0).count_ones() as usize
+            count
+                + block_mask_neon::<3>(
+                    block, first, second, third,
+                    // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "NEEDLES is three, so the fourth pure constant argument never participates in a comparison or mask")]
+                    0,
+                )
+                .count_ones() as usize
         });
         return count + count3_scalar(first, second, third, tail);
     }
@@ -1901,7 +2097,13 @@ fn count1_scalar(needle: u8, input: &[u8]) -> usize {
 /// Locates the first byte equal to either needle.
 #[inline]
 pub fn find2(first: u8, second: u8, input: &[u8]) -> Option<usize> {
-    find::<2>(input, first, second, 0, 0)
+    find::<2>(
+        input, first, second,
+        // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "NEEDLES is two, so this pure constant argument is ignored by every search kernel")]
+        0,
+        // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "NEEDLES is two, so this pure constant argument is ignored by every search kernel")]
+        0,
+    )
 }
 
 /// Locates the first byte equal to any of three needles, without a scalar prefix.
@@ -1911,7 +2113,11 @@ pub fn find2(first: u8, second: u8, input: &[u8]) -> Option<usize> {
 /// that pays off when a hit is expected within a few bytes is pure overhead.
 #[inline]
 pub fn find3(first: u8, second: u8, third: u8, input: &[u8]) -> Option<usize> {
-    find::<3>(input, first, second, third, 0)
+    find::<3>(
+        input, first, second, third,
+        // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "NEEDLES is three, so the fourth pure constant argument is ignored by every search kernel")]
+        0,
+    )
 }
 
 /// Locates the first byte equal to any of four needles, without a scalar prefix.
@@ -1930,19 +2136,37 @@ pub fn find4(first: u8, second: u8, third: u8, fourth: u8, input: &[u8]) -> Opti
 /// as the end of a short field.
 #[inline]
 pub fn find1_near(first: u8, input: &[u8]) -> Option<usize> {
-    find_near::<1>(input, first, 0, 0, 0)
+    find_near::<1>(
+        input, first,
+        // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "NEEDLES is one, so this pure constant argument is ignored by every search kernel")]
+        0,
+        // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "NEEDLES is one, so this pure constant argument is ignored by every search kernel")]
+        0,
+        // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "NEEDLES is one, so this pure constant argument is ignored by every search kernel")]
+        0,
+    )
 }
 
 /// Locates the first byte equal to either needle; see [`find1_near`].
 #[inline]
 pub fn find2_near(first: u8, second: u8, input: &[u8]) -> Option<usize> {
-    find_near::<2>(input, first, second, 0, 0)
+    find_near::<2>(
+        input, first, second,
+        // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "NEEDLES is two, so this pure constant argument is ignored by every search kernel")]
+        0,
+        // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "NEEDLES is two, so this pure constant argument is ignored by every search kernel")]
+        0,
+    )
 }
 
 /// Locates the first byte equal to any of three needles; see [`find1_near`].
 #[inline]
 pub fn find3_near(first: u8, second: u8, third: u8, input: &[u8]) -> Option<usize> {
-    find_near::<3>(input, first, second, third, 0)
+    find_near::<3>(
+        input, first, second, third,
+        // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "NEEDLES is three, so the fourth pure constant argument is ignored by every search kernel")]
+        0,
+    )
 }
 
 /// Locates the first byte equal to any of four needles; see [`find1_near`].
@@ -1979,10 +2203,14 @@ fn find<const NEEDLES: usize>(
         return unsafe { find_sse2_short::<NEEDLES>(input, first, second, third, fourth) };
     }
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-    if input.len() >= NEON_BLOCK_BYTES {
+    if
+    // #[gamma::skip(cond.always_false, cond.always_true, cond.negate, relational.ge_to_gt, relational.ge_to_le, tag = "equivalent", reason = "NEON and the following complete searches accept all lengths and return the same first matching byte; their complete blocks and bounded tails require no allocation or state changes")]
+    input.len() >= NEON_BLOCK_BYTES {
         return find_neon::<NEEDLES>(input, first, second, third, fourth);
     }
-    if input.len() >= 8 {
+    if
+    // #[gamma::skip(cond.always_false, cond.always_true, cond.negate, relational.ge_to_gt, relational.ge_to_le, literal.int_decrement, literal.int_increment, literal.int_to_one, literal.int_to_zero, tag = "equivalent", reason = "SWAR accepts all lengths using complete eight-byte chunks and bounded tails, including scalar fallback below eight; either branch returns the first matching byte with no allocation or state changes")]
+    input.len() >= 8 {
         return find_short_swar::<NEEDLES>(input, first, second, third, fourth);
     }
     find_scalar::<NEEDLES>(input, first, second, third, fourth)
@@ -2044,7 +2272,10 @@ fn find_near<const NEEDLES: usize>(
     }
     #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
     {
-        let probe = input.len().min(NEAR_PROBE_BYTES);
+        let probe = input.len().min(
+            // #[gamma::skip(expr.decrement, expr.increment, tag = "equivalent", reason = "the tunable probe is at least one and bounded; changing it partitions the same input into ordered complete prefix and suffix searches with identical first match and no allocation or state changes")]
+            NEAR_PROBE_BYTES,
+        );
         let prefix = &input[..probe];
         if let Some(at) = find_short_swar::<NEEDLES>(prefix, first, second, third, fourth) {
             return Some(at);
@@ -2171,9 +2402,12 @@ fn find_short_swar<const NEEDLES: usize>(
     }
     let scanned = words.len() * 8;
     if let Some(last) = input.last_chunk::<8>() {
+        let shift_stride =
+            // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "The overlap is 1..=7 bytes and each SWAR hit occupies its byte's high bit; increasing this stride to nine shifts hits by at most seven extra bits, preserving the first tail hit and its byte index")]
+            8;
         let mask =
             swar_match_mask::<NEEDLES>(u64::from_le_bytes(*last), first, second, third, fourth)
-                >> ((8 - tail.len()) * 8);
+                >> ((8 - tail.len()) * shift_stride);
         return (mask != 0).then(|| scanned + (mask.trailing_zeros() as usize >> 3));
     }
     find_scalar::<NEEDLES>(tail, first, second, third, fourth).map(|at| scanned + at)
@@ -2195,6 +2429,8 @@ fn find_scalar<const NEEDLES: usize>(
         if matches::<NEEDLES>(unsafe { *ptr.add(i) }, first, second, third, fourth) {
             return Some(i);
         }
+        // #[gamma::skip(stmt.delete_assign, reason = "interrupted campaign: timeout or out of memory")]
+        // #[gamma::skip(literal.int_decrement, reason = "interrupted campaign: timeout or out of memory")]
         i += 1;
     }
     None
@@ -2689,7 +2925,11 @@ fn scan_skip_span_avx2(input: &[u8], quote: u8, terminator: u8) -> Option<(usize
 )]
 #[must_use]
 pub fn contains_any3(a: u8, b: u8, c: u8, input: &[u8]) -> bool {
-    contains_any::<3>(input, a, b, c, 0)
+    contains_any::<3>(
+        input, a, b, c,
+        // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "NEEDLES is three, so the fourth pure constant argument is ignored by every membership kernel")]
+        0,
+    )
 }
 
 /// Returns whether `input` contains any of four target bytes.
@@ -2716,11 +2956,13 @@ pub fn scan_plain_record_starts(
     max_record_len: usize,
     out: &mut [u64],
 ) -> (usize, usize) {
-    if out.is_empty() || start >= input.len() {
+    if
+    // #[gamma::skip(logical.or_remove_right, relational.ge_to_gt, tag = "equivalent", reason = "at or beyond EOF the saturating fast-path length is zero and the scalar scan has no iterations, returning the identical untouched output and start without reads or allocations")]
+    out.is_empty() || start >= input.len() {
         return (0, start);
     }
     #[cfg(target_arch = "x86_64")]
-    if input.len() - start >= 32 && avx2_available() {
+    if input.len().saturating_sub(start) >= 32 && avx2_available() {
         // SAFETY: runtime detection established AVX2 support.
         return unsafe { scan_plain_record_starts_avx2(input, start, quote, max_record_len, out) };
     }
@@ -2740,6 +2982,8 @@ fn scan_plain_record_starts_scalar(
     let len = input.len();
     let max_out = out.len();
     while pos < len {
+        #[cfg(test)]
+        PLAIN_SCAN_BYTES.with(|reads| reads.set(reads.get() + 1));
         let byte = input[pos];
         if byte == quote {
             return (written, rec_start);
@@ -2758,6 +3002,7 @@ fn scan_plain_record_starts_scalar(
         } else if pos - rec_start >= max_record_len {
             return (written, rec_start);
         }
+        // #[gamma::skip(literal.int_decrement, stmt.delete_assign, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
         pos += 1;
     }
     (written, rec_start)
@@ -3023,12 +3268,18 @@ fn contains_any<const NEEDLES: usize>(
             // SAFETY: Runtime detection proved AVX2 support and `len >= 32`.
             return unsafe { contains_any_avx2::<NEEDLES>(input, first, second, third, fourth) };
         }
-        if len >= 8 {
+        if
+        // #[gamma::skip(relational.ge_to_gt, literal.int_increment, tag = "equivalent", reason = "at length eight the alternate first and last four-byte loads cover the same eight bytes, with identical membership and no allocation or state changes")]
+        len >= 8 {
             // SAFETY: `len >= 8` guarantees valid unaligned 8-byte loads.
             unsafe {
-                if len <= 16 {
+                if
+                // #[gamma::skip(cond.always_false, relational.le_to_lt, literal.int_decrement, literal.int_to_one, literal.int_to_zero, tag = "equivalent", reason = "excluded short lengths use the complete bounded find kernel; both paths test the same membership without allocation or state changes")]
+                len <= 16 {
                     let head = ptr.cast::<u64>().read_unaligned();
-                    if len == 8 {
+                    if
+                    // #[gamma::skip(cond.always_false, literal.int_decrement, literal.int_to_one, literal.int_to_zero, tag = "equivalent", reason = "the surrounding length guard excludes lengths below eight; skipping the length-eight shortcut checks its identical word twice, without changing membership, allocation, or state")]
+                    len == 8 {
                         return swar_match_mask::<NEEDLES>(head, first, second, third, fourth) != 0;
                     }
                     let tail = ptr.add(len - 8).cast::<u64>().read_unaligned();
@@ -3720,6 +3971,11 @@ fn neon_half_mask(found: core::arch::aarch64::uint8x16_t) -> u16 {
             | (u16::from(vaddv_u8(vget_high_u8(selected))) << 8)
     }
 }
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[cfg(test)]
+#[path = "search_tests.rs"]
+mod focused_tests;
 
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[cfg(test)]

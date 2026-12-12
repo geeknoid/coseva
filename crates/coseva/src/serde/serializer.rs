@@ -324,6 +324,7 @@ impl<S: RecordEmit, const HEADERLESS: bool> ser::Serializer
         ))
     }
 
+    // #[gamma::skip(parameter.default_shadow, reason = "sequence length is deliberately unused by the CSV record serializer")]
     fn serialize_seq(self, _len: Option<usize>) -> Result<Self::SerializeSeq, Error> {
         Ok(self)
     }
@@ -354,6 +355,7 @@ impl<S: RecordEmit, const HEADERLESS: bool> ser::Serializer
         ))
     }
 
+    // #[gamma::skip(parameter.default_shadow, reason = "all map lengths are rejected with the same unsupported-shape error")]
     fn serialize_map(self, _len: Option<usize>) -> Result<Self::SerializeMap, Error> {
         Err(Error::detailed(
             ErrorKind::Serde,
@@ -642,6 +644,7 @@ impl<S: RecordEmit> ser::Serializer for FieldSerializer<'_, S> {
         ))
     }
 
+    // #[gamma::skip(parameter.default_shadow, reason = "all sequence lengths are rejected with the same unsupported-field error")]
     fn serialize_seq(self, _len: Option<usize>) -> Result<Self::SerializeSeq, Error> {
         Err(Error::detailed(
             ErrorKind::Serde,
@@ -682,6 +685,7 @@ impl<S: RecordEmit> ser::Serializer for FieldSerializer<'_, S> {
         ))
     }
 
+    // #[gamma::skip(parameter.default_shadow, reason = "all map lengths are rejected with the same unsupported-field error")]
     fn serialize_map(self, _len: Option<usize>) -> Result<Self::SerializeMap, Error> {
         Err(Error::detailed(
             ErrorKind::Serde,

@@ -42,6 +42,7 @@ csv-core = "0.1"
 fast-float2 = { version = "0.2", default-features = false }
 gungraun = "0.20"
 itoa = "1"
+loom = "0.7"
 insta = { version = "1", default-features = false }
 macro_rules_attribute = "0.2"
 memmap2 = "0.9"
@@ -115,6 +116,12 @@ multiple_crate_versions = "allow"
 [workspace.lints.rustdoc]
 missing_crate_level_docs = "warn"
 unescaped_backticks = "warn"
+
+[profile.gamma]
+inherits = "dev"
+opt-level = 2
+debug-assertions = true
+overflow-checks = true
 
 [profile.release]
 lto = "fat"

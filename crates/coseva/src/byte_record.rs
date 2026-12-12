@@ -891,6 +891,7 @@ impl DoubleEndedIterator for ByteRecordIntoIter {
         if last < self.index {
             return None;
         }
+        // #[gamma::skip(try.propagate_to_unwrap, reason = "last is len - 1 and was checked against the consumed prefix, so get(last) cannot be None")]
         let field = self.record.get(last)?.to_vec();
         self.record.storage.truncate(last);
         Some(field)
@@ -916,6 +917,19 @@ impl IntoIterator for ByteRecord {
 /// arrives.
 #[cfg(feature = "serde")]
 pub(crate) const MAX_HINTED_FIELDS: usize = 4096;
+
+#[cfg(feature = "serde")]
+#[inline]
+pub(crate) fn bounded_sequence_hint(hint: Option<usize>) -> usize {
+    hint.unwrap_or(0).min(MAX_HINTED_FIELDS)
+}
+
+#[cfg(all(test, feature = "serde"))]
+std::thread_local! {
+    static FIELD_SEQUENCE_CAPACITY: core::cell::Cell<usize> = const {
+        core::cell::Cell::new(0)
+    };
+}
 
 /// Serializes as a sequence with one element per field: `None` for a null
 /// field and `Some(bytes)` otherwise, so [`push_null`](Self::push_null)
@@ -964,7 +978,7 @@ impl<'de> Visitor<'de> for ByteRecordVisitor {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<ByteRecord, A::Error> {
-        let hinted = seq.size_hint().unwrap_or(0).min(MAX_HINTED_FIELDS);
+        let hinted = bounded_sequence_hint(seq.size_hint());
         let mut record = ByteRecord::with_capacity(hinted, 0);
         while seq.next_element_seed(ByteFieldSeed(&mut record))?.is_some() {}
         Ok(record)
@@ -1014,10 +1028,12 @@ impl<'de> Visitor<'de> for ByteFieldSeed<'_> {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-        let mut field = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(MAX_HINTED_FIELDS));
+        let mut field = Vec::with_capacity(bounded_sequence_hint(seq.size_hint()));
         while let Some(byte) = seq.next_element::<u8>()? {
             field.push(byte);
         }
+        #[cfg(test)]
+        FIELD_SEQUENCE_CAPACITY.with(|capacity| capacity.set(field.capacity()));
         self.visit_bytes(&field)
     }
 }
@@ -1027,6 +1043,109 @@ impl<'de> Visitor<'de> for ByteFieldSeed<'_> {
 mod tests {
     use super::*;
     use crate::span::{Source, Span, SpanSet};
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn sequence_hint_bounds_are_checked_before_any_allocation() {
+        for (hint, expected) in [
+            (None, 0),
+            (Some(0), 0),
+            (Some(3), 3),
+            (Some(MAX_HINTED_FIELDS - 1), MAX_HINTED_FIELDS - 1),
+            (Some(MAX_HINTED_FIELDS), MAX_HINTED_FIELDS),
+            (Some(MAX_HINTED_FIELDS + 1), MAX_HINTED_FIELDS),
+            (Some(usize::MAX), MAX_HINTED_FIELDS),
+        ] {
+            assert_eq!(bounded_sequence_hint(hint), expected);
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn deserialization_caps_untrusted_field_count_hints_without_dropping_fields() {
+        struct Hinted {
+            remaining: usize,
+            hint: Option<usize>,
+        }
+        impl<'de> SeqAccess<'de> for Hinted {
+            type Error = ::serde::de::value::Error;
+
+            fn next_element_seed<T: DeserializeSeed<'de>>(
+                &mut self,
+                seed: T,
+            ) -> Result<Option<T::Value>, Self::Error> {
+                if self.remaining == 0 {
+                    return Ok(None);
+                }
+                self.remaining -= 1;
+                seed.deserialize(::serde::de::value::UnitDeserializer::new())
+                    .map(Some)
+            }
+
+            fn size_hint(&self) -> Option<usize> {
+                self.hint
+            }
+        }
+        for remaining in [0, 3] {
+            for hint in [None, Some(0), Some(1), Some(7), Some(MAX_HINTED_FIELDS + 1)] {
+                let record = ByteRecordVisitor
+                    .visit_seq(Hinted { remaining, hint })
+                    .expect("nullable fields");
+                assert_eq!(record.len(), remaining);
+                assert!(record.field_capacity() <= MAX_HINTED_FIELDS);
+                let reserved = hint.unwrap_or(0).min(MAX_HINTED_FIELDS);
+                if reserved >= remaining {
+                    assert_eq!(record.field_capacity(), reserved);
+                }
+                assert_eq!(record.byte_capacity(), 0);
+                for index in 0..remaining {
+                    assert_eq!(record.is_null(index), Some(true));
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn byte_sequence_fields_use_bounded_hints_for_their_temporary_buffer() {
+        struct HintedBytes<'a> {
+            bytes: &'a [u8],
+            hint: usize,
+        }
+        impl<'de> SeqAccess<'de> for HintedBytes<'_> {
+            type Error = ::serde::de::value::Error;
+
+            fn next_element_seed<T: DeserializeSeed<'de>>(
+                &mut self,
+                seed: T,
+            ) -> Result<Option<T::Value>, Self::Error> {
+                let Some((&byte, rest)) = self.bytes.split_first() else {
+                    return Ok(None);
+                };
+                self.bytes = rest;
+                seed.deserialize(::serde::de::value::U8Deserializer::new(byte))
+                    .map(Some)
+            }
+
+            fn size_hint(&self) -> Option<usize> {
+                Some(self.hint)
+            }
+        }
+        for bytes in [b"".as_slice(), b"hello"] {
+            for (hint, reserved) in [(17, 17), (usize::MAX, 4096)] {
+                let mut record = ByteRecord::new();
+                ByteFieldSeed(&mut record)
+                    .visit_seq(HintedBytes { bytes, hint })
+                    .unwrap();
+                assert_eq!(record.iter().collect::<Vec<_>>(), [bytes]);
+                assert_eq!(record.is_null(0), Some(false));
+                assert_eq!(
+                    FIELD_SEQUENCE_CAPACITY.with(core::cell::Cell::get),
+                    reserved
+                );
+            }
+        }
+    }
 
     #[cfg(feature = "serde")]
     #[test]

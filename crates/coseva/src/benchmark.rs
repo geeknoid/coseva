@@ -231,6 +231,19 @@ pub fn index_stitch(input: &IndexStitch) -> usize {
 mod tests {
     use super::*;
 
+    #[cfg(all(feature = "index", feature = "parallel"))]
+    #[test]
+    fn index_benchmarks_preserve_requested_worker_and_chunk_counts() {
+        let source = b"x,y\n".repeat(4096);
+        for requested in [2, 3, 4] {
+            assert_eq!(index_build(&source, requested).unwrap(), 4096);
+            assert_eq!(crate::index::benchmark_work_for_testing().0, requested);
+            let input = index_stitch_input(&source, requested).unwrap();
+            assert_eq!(crate::index::benchmark_work_for_testing().1, requested);
+            assert!(index_stitch(&input) > 0);
+        }
+    }
+
     #[test]
     fn dispatch_arm_names() {
         assert_eq!(

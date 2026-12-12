@@ -225,7 +225,11 @@ impl<'de, F, N> CsvDeserializer<'de, F, N> {
             ));
         }
         Ok(match self.fields.next() {
-            Some((bytes, null)) => FieldDeserializer::present(bytes, null),
+            Some((bytes, null)) => FieldDeserializer::present(
+                bytes,
+                // #[gamma::skip(bool_expr.negate, tag = "equivalent", reason = "only_field feeds scalar and enum methods, none of which reads the NULL flag; record-level deserialize_option handles NULL before this helper")]
+                null,
+            ),
             None => FieldDeserializer::missing(),
         })
     }
@@ -371,11 +375,10 @@ where
     ) -> Result<V::Value, Error> {
         match self.headers {
             Some(HeaderView::Full(cache)) => {
-                let skipping = cache.begin_struct(
-                    self.target,
-                    name,
-                    visit_map_address::<V, KeyedMap<'static>>(),
-                );
+                let skipping = cache.begin_struct(self.target, name, {
+                    // #[gamma::skip(expr.increment, expr.decrement, tag = "equivalent", reason = "The address is an opaque equality-only cache key, never dereferenced; translating every visitor key by the same unit preserves all identities, and executable visitor addresses are not integer overflow boundaries")]
+                    visit_map_address::<V, KeyedMap<'static>>()
+                });
                 if skipping {
                     visitor.visit_map(SkippedMapDeserializer::new(cache, self.fields))
                 } else {
@@ -404,7 +407,10 @@ where
 fn reject_repeated_header(cache: &StructCache) -> Result<(), Error> {
     match cache.first_repeated_column() {
         Some(column) => {
-            let name = cache.names.get(column).unwrap_or("");
+            let name = cache.names.get(column).unwrap_or(
+                // #[gamma::skip(literal.str_to_xyzzy, tag = "equivalent", reason = "first_repeated_column derives its index by enumerating this same validated names prefix, so get(column) is always Some")]
+                "",
+            );
             Err(Error::field(ErrorKind::DuplicateHeader, column, None)
                 .with_field_name(name.to_owned()))
         }
@@ -423,6 +429,7 @@ fn reject_repeated_header(cache: &StructCache) -> Result<(), Error> {
 )]
 fn visit_map_address<'de, V: de::Visitor<'de>, M: de::MapAccess<'de>>() -> usize {
     let visit_map: fn(V, M) -> Result<V::Value, M::Error> = V::visit_map::<M>;
+    // #[gamma::skip(expr.increment, expr.decrement, tag = "equivalent", reason = "This result is an opaque equality-only visitor key, never a callable pointer; translating all non-boundary executable addresses by the same unit preserves cache identity and resource behavior")]
     visit_map as usize
 }
 
@@ -964,14 +971,20 @@ impl<'de, F> SkippedMapDeserializer<'de, F> {
     fn new(cache: &'de StructCache, fields: F) -> Self {
         let ignored = cache.ignored_mask();
         let wide_ignored = cache.wide_ignored();
-        let wanted_mask = if wide_ignored.is_empty() {
-            let valid = if cache.columns >= 64 {
+        let wanted_mask = if
+        // #[gamma::skip(cond.always_true, tag = "equivalent", reason = "For wide headers both map access methods ignore wanted_mask and use the wide bitset; computing this bounded scalar mask changes no iteration, allocation, or bitset reads")]
+        wide_ignored.is_empty() {
+            let valid = if cache.columns >=
+                // #[gamma::skip(literal.int_decrement, tag = "equivalent", reason = "At 63 columns the only additional wanted bit is column 63, exactly the same end-of-map sentinel selected by an exhausted valid mask")]
+                64
+            {
                 u64::MAX
             } else {
                 (1_u64 << cache.columns) - 1
             };
             !ignored & valid
         } else {
+            // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "wanted_mask is never read for a wide header; both key and entry iteration use next_wanted_column instead")]
             0
         };
         Self {
@@ -981,7 +994,9 @@ impl<'de, F> SkippedMapDeserializer<'de, F> {
             wanted_mask,
             ignored,
             wide_ignored,
-            has_key: false,
+            has_key:
+                // #[gamma::skip(literal.bool_flip, tag = "equivalent", reason = "Valid MapAccess consumers request a key before a separate value, which sets has_key true; next_entry does not read it, so the initializer never affects decoding or error annotation")]
+                false,
         }
     }
 }
@@ -1034,7 +1049,11 @@ where
     where
         V: de::DeserializeSeed<'de>,
     {
-        let has_key = mem::replace(&mut self.has_key, false);
+        let has_key = mem::replace(
+            &mut self.has_key,
+            // #[gamma::skip(literal.bool_flip, tag = "equivalent", reason = "The replacement does not change the returned pending-key flag; the next valid separate value is preceded by a key that overwrites it, and next_entry never reads it")]
+            false,
+        );
         let field = match self.fields.next() {
             Some((bytes, null)) => FieldDeserializer::present(bytes, null),
             None => FieldDeserializer::missing(),
@@ -1159,7 +1178,11 @@ where
     where
         V: de::DeserializeSeed<'de>,
     {
-        let has_key = mem::replace(&mut self.has_key, false);
+        let has_key = mem::replace(
+            &mut self.has_key,
+            // #[gamma::skip(literal.bool_flip, tag = "equivalent", reason = "The replacement does not change the returned pending-key flag; the next valid separate value is preceded by a key that overwrites it, and next_entry never reads it")]
+            false,
+        );
         let observer = self.observing.then_some((self.cache, self.column));
         let field = match self.fields.next() {
             Some((bytes, null)) => FieldDeserializer::present(bytes, null).observed(observer),
@@ -1282,6 +1305,359 @@ impl<'de> de::VariantAccess<'de> for UnitVariantAccess {
 mod tests {
     use super::super::struct_cache::mask_contains;
     use super::*;
+    use crate::config::ParseOptions;
+    use crate::stream::adapters::SliceReader;
+
+    #[derive(Debug)]
+    struct AnyMap;
+
+    impl<'de> de::Visitor<'de> for AnyMap {
+        type Value = Self;
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a map")
+        }
+        fn visit_map<M: de::MapAccess<'de>>(self, mut map: M) -> Result<Self, M::Error> {
+            while map
+                .next_entry::<de::IgnoredAny, de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok(self)
+        }
+    }
+
+    impl<'de> de::Deserialize<'de> for AnyMap {
+        fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            deserializer.deserialize_any(Self)
+        }
+    }
+
+    #[test]
+    fn non_struct_maps_do_not_write_struct_learning_bitsets() {
+        use super::super::struct_cache::IGNORED_COLUMN_WRITES;
+        let input = b"first,second\none,two\n";
+        let mut reader =
+            SliceReader::<crate::format::Csv>::new(input, ParseOptions::new()).unwrap();
+        let mut line = reader.next_line().unwrap().unwrap();
+        IGNORED_COLUMN_WRITES.with(|count| count.set(0));
+        line.deserialized::<AnyMap>().unwrap();
+        assert_eq!(IGNORED_COLUMN_WRITES.with(core::cell::Cell::get), 0);
+    }
+
+    #[test]
+    fn a_failed_struct_cannot_commit_partial_learning_during_a_later_map_row() {
+        use super::super::struct_cache::LEARNED_COLUMN_WRITES;
+        #[derive(Debug, ::serde::Deserialize)]
+        struct Row {
+            wanted: u32,
+        }
+        let input = b"ignored,wanted\nskip,bad\nkeep,7\nagain,9\n";
+        let mut reader =
+            SliceReader::<crate::format::Csv>::new(input, ParseOptions::new()).unwrap();
+        let error = reader
+            .next_line()
+            .unwrap()
+            .unwrap()
+            .deserialized::<Row>()
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Serde);
+        assert_eq!(error.location().field, 1);
+        LEARNED_COLUMN_WRITES.with(|count| count.set(0));
+        reader
+            .next_line()
+            .unwrap()
+            .unwrap()
+            .deserialized::<AnyMap>()
+            .unwrap();
+        assert_eq!(LEARNED_COLUMN_WRITES.with(core::cell::Cell::get), 0);
+        assert_eq!(
+            reader
+                .next_line()
+                .unwrap()
+                .unwrap()
+                .deserialized::<Row>()
+                .unwrap()
+                .wanted,
+            9
+        );
+    }
+
+    #[test]
+    fn skipped_maps_support_interleaved_key_value_and_entry_requests() {
+        use serde::de::MapAccess as _;
+        let headers: ByteRecord = ["first", "ignored", "third", "fourth"]
+            .into_iter()
+            .collect();
+        let mut cache = StructCache::new();
+        cache.sync(Some(&headers));
+        assert!(!cache.begin_struct("Target", "MixedAccess", 7));
+        cache.note_ignored(1);
+        cache.commit();
+        for entry_first in [false, true] {
+            let fields = [
+                (b"1".as_slice(), false),
+                (b"\xff", false),
+                (b"3", false),
+                (b"4", false),
+            ];
+            let mut map = SkippedMapDeserializer::new(&cache, fields.into_iter());
+            for (index, (key, value)) in [("first", 1), ("third", 3), ("fourth", 4)]
+                .into_iter()
+                .enumerate()
+            {
+                if (index % 2 == 0) == entry_first {
+                    assert_eq!(
+                        map.next_entry::<String, u32>().unwrap(),
+                        Some((key.into(), value))
+                    );
+                } else {
+                    assert_eq!(map.next_key::<String>().unwrap(), Some(key.into()));
+                    assert_eq!(map.next_value::<u32>().unwrap(), value);
+                }
+            }
+            assert_eq!(map.next_entry::<String, u32>().unwrap(), None);
+            assert_eq!(map.next_key::<String>().unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn any_map_deserialization_rejects_repeated_headers_even_in_short_rows() {
+        let headers: ByteRecord = ["same", "same"].into_iter().collect();
+        let mut cache = StructCache::new();
+        cache.sync(Some(&headers));
+        let deserializer = CsvDeserializer::new(
+            [b"value".as_slice()].into_iter(),
+            Some(HeaderView::Full(&cache)),
+        );
+        let error = de::Deserializer::deserialize_any(deserializer, AnyMap).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::DuplicateHeader);
+        assert_eq!(error.location().field, 1);
+        assert_eq!(error.field_name(), Some("same"));
+    }
+
+    #[test]
+    fn scalar_errors_preserve_the_exact_expected_value_diagnostics() {
+        let boolean = bool::deserialize(FieldDeserializer::present(b"maybe", false))
+            .expect_err("not a boolean");
+        assert_eq!(boolean.kind(), ErrorKind::Serde);
+        assert_eq!(
+            boolean.to_string(),
+            "expected \"true\", \"false\", \"1\", or \"0\""
+        );
+        let character = char::deserialize(FieldDeserializer::present(b"ab", false))
+            .expect_err("two characters");
+        assert_eq!(character.kind(), ErrorKind::Serde);
+        assert_eq!(
+            character.to_string(),
+            "expected a single character, got more than one"
+        );
+    }
+
+    #[test]
+    fn scalar_records_reject_a_second_field_and_keep_present_empty_values() {
+        for fields in [vec![b"value".as_slice()], vec![b"".as_slice()]] {
+            let decoded = String::deserialize(CsvDeserializer::new(fields.iter().copied(), None))
+                .expect("one field");
+            assert_eq!(decoded.as_bytes(), fields[0]);
+        }
+        let error = String::deserialize(CsvDeserializer::new(
+            [b"first".as_slice(), b"second"].into_iter(),
+            None,
+        ))
+        .expect_err("a scalar cannot silently discard the second field");
+        assert_eq!(
+            error.kind(),
+            ErrorKind::FieldCountMismatch {
+                expected: 1,
+                actual: 2
+            }
+        );
+        assert_eq!(error.location().field, 1);
+    }
+
+    #[test]
+    fn map_entry_deserialization_distinguishes_empty_values_and_nulls_and_propagates_bad_keys() {
+        use serde::de::MapAccess as _;
+        let headers: ByteRecord = ["empty", "null"].into_iter().collect();
+        let mut cache = StructCache::new();
+        cache.sync(Some(&headers));
+        let fields = [(b"".as_slice(), false), (b"".as_slice(), true)];
+        let mut map = MapDeserializer::full(&cache, fields.into_iter(), false);
+        assert_eq!(
+            map.next_entry::<String, Option<String>>().unwrap(),
+            Some(("empty".into(), Some(String::new())))
+        );
+        assert_eq!(
+            map.next_entry::<String, Option<String>>().unwrap(),
+            Some(("null".into(), None))
+        );
+        assert_eq!(map.next_entry::<String, Option<String>>().unwrap(), None);
+        let mut map = MapDeserializer::full(&cache, fields.into_iter(), false);
+        assert_eq!(
+            map.next_entry::<u32, String>().unwrap_err().kind(),
+            ErrorKind::Serde
+        );
+
+        let headers: ByteRecord = [b"ok".as_slice(), b"\xff"].into_iter().collect();
+        let mut cache = StructCache::new();
+        cache.sync(Some(&headers));
+        let mut map = MapDeserializer::full(&cache, fields.into_iter(), false);
+        assert_eq!(
+            map.next_entry::<String, Option<String>>().unwrap(),
+            Some(("ok".into(), Some(String::new())))
+        );
+        let error = map.next_entry::<String, Option<String>>().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Serde);
+        assert!(
+            error
+                .to_string()
+                .starts_with("CSV header is not valid UTF-8:")
+        );
+    }
+
+    #[test]
+    fn struct_skip_caches_separate_visitors_even_for_the_same_target_and_struct_name() {
+        use serde::de::MapAccess;
+        struct Switching;
+        struct Visitor<const READ_FIRST: bool>;
+        impl<'de, const READ_FIRST: bool> de::Visitor<'de> for Visitor<READ_FIRST> {
+            type Value = (Option<String>, String);
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a two-column record")
+            }
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                let mut first = None;
+                let mut second = String::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "first" && READ_FIRST {
+                        first = Some(map.next_value()?);
+                    } else if key == "second" {
+                        second = map.next_value()?;
+                    } else {
+                        map.next_value::<de::IgnoredAny>()?;
+                    }
+                }
+                Ok((first, second))
+            }
+        }
+        let headers: ByteRecord = ["first", "second"].into_iter().collect();
+        let mut cache = StructCache::new();
+        cache.sync(Some(&headers));
+        for read_first in [false, false, true, true, false] {
+            let fields = [b"retained".as_slice(), b"value"];
+            let deserializer =
+                CsvDeserializer::new(fields.into_iter(), Some(HeaderView::Full(&cache)))
+                    .for_target::<Switching>();
+            let value = if read_first {
+                de::Deserializer::deserialize_struct(deserializer, "SameName", &[], Visitor::<true>)
+            } else {
+                de::Deserializer::deserialize_struct(
+                    deserializer,
+                    "SameName",
+                    &[],
+                    Visitor::<false>,
+                )
+            }
+            .unwrap();
+            cache.commit();
+            assert_eq!(
+                value,
+                (read_first.then(|| "retained".into()), "value".into())
+            );
+        }
+    }
+
+    #[test]
+    fn skipped_entry_visitors_preserve_nullable_values_across_word_boundaries() {
+        use serde::de::MapAccess as _;
+
+        for columns in [0, 1, 2, 63, 64, 65, 129] {
+            let headers: ByteRecord = (0..columns)
+                .map(|column| format!("column{column}"))
+                .collect();
+            let mut cache = StructCache::new();
+            cache.sync(Some(&headers));
+            assert!(!cache.begin_struct("Target", "Sparse", 7));
+            for column in (0..columns).filter(|column| column % 3 == 0) {
+                cache.note_ignored(column);
+            }
+            cache.commit();
+            let fields = (0..columns).map(|column| {
+                if column % 2 == 0 {
+                    (b"7".as_slice(), false)
+                } else {
+                    (b"".as_slice(), true)
+                }
+            });
+            let mut map = SkippedMapDeserializer::new(&cache, fields);
+            assert_eq!(map.size_hint(), Some(columns));
+            for column in (0..columns).filter(|column| column % 3 != 0) {
+                let expected = (format!("column{column}"), (column % 2 == 0).then_some(7));
+                assert_eq!(
+                    map.next_entry::<String, Option<u32>>().expect("entry"),
+                    Some(expected)
+                );
+                assert_eq!(map.size_hint(), Some(columns - column - 1));
+            }
+            assert_eq!(map.next_entry::<String, Option<u32>>().expect("end"), None);
+            assert_eq!(map.size_hint(), Some(0));
+        }
+    }
+
+    #[test]
+    fn skipped_entry_visitors_propagate_key_value_and_trailing_field_errors() {
+        use serde::de::MapAccess as _;
+
+        let headers: ByteRecord = ["ignore", "kept"].into_iter().collect();
+        let mut cache = StructCache::new();
+        cache.sync(Some(&headers));
+        assert!(!cache.begin_struct("Target", "Sparse", 7));
+        cache.note_ignored(0);
+        cache.commit();
+        let fields = [(b"drop".as_slice(), false), (b"bad".as_slice(), false)];
+        let mut map = SkippedMapDeserializer::new(&cache, fields.into_iter());
+        assert_eq!(
+            map.next_entry::<u32, String>()
+                .expect_err("key must fail")
+                .kind(),
+            ErrorKind::Serde
+        );
+        let mut map = SkippedMapDeserializer::new(&cache, fields.into_iter());
+        let error = map
+            .next_entry::<String, u32>()
+            .expect_err("value must fail");
+        assert_eq!(error.kind(), ErrorKind::Serde);
+        assert_eq!(error.location().field, 1);
+        assert_eq!(error.field_name(), Some("kept"));
+
+        let fields = [
+            (b"drop".as_slice(), false),
+            (b"7".as_slice(), false),
+            (b"extra".as_slice(), false),
+        ];
+        let mut map = SkippedMapDeserializer::new(&cache, fields.into_iter());
+        assert_eq!(
+            map.next_entry::<String, u32>().expect("kept field"),
+            Some(("kept".to_owned(), 7))
+        );
+        let error = map.next_entry::<String, u32>().expect_err("extra field");
+        assert_eq!(
+            error.kind(),
+            ErrorKind::FieldCountMismatch {
+                expected: 2,
+                actual: 3
+            }
+        );
+    }
+
+    #[test]
+    fn no_nulls_skips_never_mark_a_field_null() {
+        let mut flags = NoNulls;
+        for skip in [0, 1, 63, 64, usize::MAX] {
+            assert!(!flags.nth_null(skip));
+            assert!(!flags.next_null());
+            assert!(!flags.peek_null());
+        }
+    }
     use crate::ByteRecord;
     use serde::Deserialize as _;
     use serde::de::DeserializeSeed;
@@ -1349,6 +1725,33 @@ mod tests {
         let wrapped = Wrapped::deserialize(DiscardOnly)
             .expect("newtype and option wrappers preserve discarding");
         assert!(wrapped.0.is_some());
+    }
+
+    #[test]
+    fn fingerprint_map_visitors_can_reserve_without_growing_their_entry_buffer() {
+        struct Entries;
+        impl<'de> de::Visitor<'de> for Entries {
+            type Value = Vec<String>;
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a map")
+            }
+            fn visit_map<M: de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                let mut entries = Vec::with_capacity(map.size_hint().unwrap_or_default());
+                let allocation = entries.as_ptr();
+                while let Some((key, _)) = map.next_entry::<String, de::IgnoredAny>()? {
+                    entries.push(key);
+                    assert_eq!(
+                        entries.as_ptr(),
+                        allocation,
+                        "the exact header hint prevents entry-buffer growth"
+                    );
+                }
+                Ok(entries)
+            }
+        }
+        let keys = ["first", "second"];
+        let entries = de::Visitor::visit_map(Entries, KeyedMap { keys: keys.iter() }).unwrap();
+        assert_eq!(entries, keys);
     }
 
     #[derive(Debug, PartialEq)]
@@ -2152,6 +2555,38 @@ mod tests {
             map.column, boundary_cache.columns,
             "skipping must not advance beyond the header count"
         );
+    }
+
+    #[test]
+    fn skipped_maps_support_entry_visitors_and_name_key_value_errors() {
+        use serde::de::MapAccess as _;
+
+        let mut headers = ByteRecord::new();
+        headers.push_field("ignored");
+        headers.push_field("kept");
+        let mut cache = StructCache::new();
+        cache.sync(Some(&headers));
+        assert!(!cache.begin_struct("", "OnlyKept", 0));
+        cache.note_ignored(0);
+        cache.commit();
+
+        let fields = [(b"drop".as_slice(), false), (b"42".as_slice(), false)];
+        let mut map = SkippedMapDeserializer::new(&cache, fields.into_iter());
+        assert_eq!(
+            map.next_entry::<String, u32>().expect("kept entry"),
+            Some(("kept".to_owned(), 42))
+        );
+        assert_eq!(map.next_entry::<String, u32>().expect("map end"), None);
+
+        let fields = [(b"drop".as_slice(), false), (b"invalid".as_slice(), false)];
+        let mut map = SkippedMapDeserializer::new(&cache, fields.into_iter());
+        assert_eq!(
+            map.next_key::<String>().expect("key").as_deref(),
+            Some("kept")
+        );
+        let error = map.next_value::<u32>().expect_err("invalid kept value");
+        assert_eq!(error.location().field, 1);
+        assert_eq!(error.field_name(), Some("kept"));
     }
 
     #[test]

@@ -28,6 +28,13 @@ use crate::search::{find1_near, find3_near};
 use crate::span::{Source, Span, SpanStorage};
 use crate::storage::{EndOffsets, RecordStorage};
 
+#[cfg(test)]
+std::thread_local! {
+    static BORROWED_QUOTED_MASK_WORK: core::cell::Cell<(usize, usize)> = const {
+        core::cell::Cell::new((0, 0))
+    };
+}
+
 /// Cached 256-byte (4×64B) SIMD structural masks carried across consecutive
 /// plain records in the same input slice so every byte is scanned at most once.
 #[derive(Clone, Copy)]
@@ -184,7 +191,6 @@ impl PlainMaskCache {
     #[must_use]
     pub fn certified_strict_crlf(&self, input: &[u8], start: usize, end: usize) -> bool {
         self.extra_byte == b'\r'
-            && self.buf_len != 0
             && end >= start + 2
             && self.input_ptr == input.as_ptr() as usize
             && self.input_len == input.len()
@@ -824,14 +830,10 @@ pub fn try_parse_quoted_prefix<const DELIMITER: u8, const CHECK_FIELD_LIMIT: boo
     }
     let len = input.len().min(max_record_bytes);
     if len == 0 {
+        // #[gamma::skip(return_value.default, reason = "Option::default() is None, exactly the value already returned here")]
         return None;
     }
     let ptr = input.as_ptr();
-    // SAFETY: `len > 0`.
-    if unsafe { *ptr } != b'"' {
-        return Some((0, false));
-    }
-
     let (bytes, ends) = output.parts_mut();
     let mut bytes_len = bytes.len();
     let mut bytes_cap = bytes.capacity();
@@ -850,10 +852,10 @@ pub fn try_parse_quoted_prefix<const DELIMITER: u8, const CHECK_FIELD_LIMIT: boo
     let mut location: usize = 0;
     let result = loop {
         if location >= len {
+            // #[gamma::skip(loop.break_value_default, reason = "Option::default() is None, exactly the value already returned here")]
             break None;
         }
-        // SAFETY: `location < len`.
-        if unsafe { *ptr.add(location) } != b'"' {
+        if input[location] != b'"' {
             break Some((location, false));
         }
 
@@ -913,6 +915,7 @@ pub fn try_parse_quoted_prefix<const DELIMITER: u8, const CHECK_FIELD_LIMIT: boo
                 // SAFETY: `cursor <= len`.
                 let remaining = unsafe { input.get_unchecked(cursor..len) };
                 let Some(rel) = find1_near(b'"', remaining) else {
+                    // #[gamma::skip(loop.break_value_default, reason = "Option::default() is None, exactly the value already returned here")]
                     break None;
                 };
                 cursor + rel
@@ -920,10 +923,12 @@ pub fn try_parse_quoted_prefix<const DELIMITER: u8, const CHECK_FIELD_LIMIT: boo
 
             let seg_len = at - segment_start;
             if !consume_field_raw_bytes(&mut field_bytes_left, seg_len, CHECK_FIELD_LIMIT) {
+                // #[gamma::skip(loop.break_value_default, reason = "Option::default() is None, exactly the value already returned here")]
                 break None;
             }
             if bytes_cap - bytes_len < seg_len + 1 {
                 // SAFETY: `bytes_len` initialized bytes; grow capacity before writing.
+                // #[gamma::skip(call_result.default, reason = "default_after preserves this call and its unit result is already Default")]
                 unsafe { reserve_packed_bytes(bytes, bytes_len, seg_len + 64) };
                 bytes_cap = bytes.capacity();
                 bytes_ptr = bytes.as_mut_ptr();
@@ -931,35 +936,18 @@ pub fn try_parse_quoted_prefix<const DELIMITER: u8, const CHECK_FIELD_LIMIT: boo
             // SAFETY: `bytes_cap - bytes_len >= seg_len + 1`, `segment_start + seg_len <= len`,
             // and `ptr` (input) does not alias `bytes_ptr`.
             unsafe {
-                let src = ptr.add(segment_start);
-                let dst = bytes_ptr.add(bytes_len);
-                if seg_len > 16 {
-                    dst.copy_from_nonoverlapping(src, seg_len);
-                } else if seg_len >= 8 {
-                    let h = src.cast::<u64>().read_unaligned();
-                    let t = src.add(seg_len - 8).cast::<u64>().read_unaligned();
-                    dst.cast::<u64>().write_unaligned(h);
-                    dst.add(seg_len - 8).cast::<u64>().write_unaligned(t);
-                } else if seg_len >= 4 {
-                    let h = src.cast::<u32>().read_unaligned();
-                    let t = src.add(seg_len - 4).cast::<u32>().read_unaligned();
-                    dst.cast::<u32>().write_unaligned(h);
-                    dst.add(seg_len - 4).cast::<u32>().write_unaligned(t);
-                } else if seg_len >= 2 {
-                    let h = src.cast::<u16>().read_unaligned();
-                    let t = src.add(seg_len - 2).cast::<u16>().read_unaligned();
-                    dst.cast::<u16>().write_unaligned(h);
-                    dst.add(seg_len - 2).cast::<u16>().write_unaligned(t);
-                } else if seg_len == 1 {
-                    dst.write(src.read());
-                }
+                crate::bytes::copy_short_nonoverlapping(
+                    ptr.add(segment_start),
+                    bytes_ptr.add(bytes_len),
+                    seg_len,
+                );
             }
             bytes_len += seg_len;
 
             let after_quote = at + 1;
-            // SAFETY: `after_quote < len` checked before dereference.
-            if after_quote < len && unsafe { *ptr.add(after_quote) } == b'"' {
+            if after_quote < len && input[after_quote] == b'"' {
                 if !consume_field_raw_bytes(&mut field_bytes_left, 2, CHECK_FIELD_LIMIT) {
+                    // #[gamma::skip(loop.break_value_default, reason = "Option::default() is None, exactly the value already returned here")]
                     break None;
                 }
                 // SAFETY: `bytes_cap - bytes_len >= 1` because we ensured `seg_len + 1` above.
@@ -973,10 +961,12 @@ pub fn try_parse_quoted_prefix<const DELIMITER: u8, const CHECK_FIELD_LIMIT: boo
             }
 
             if ends_len >= max_fields {
+                // #[gamma::skip(loop.break_value_default, reason = "Option::default() is None, exactly the value already returned here")]
                 break None;
             }
             if ends_len == ends_cap {
                 // SAFETY: `ends_len` initialized elements; grow capacity before writing.
+                // #[gamma::skip(call_result.default, reason = "default_after preserves this call and its unit result is already Default")]
                 unsafe { reserve_packed_ends(ends, ends_len, 16) };
                 ends_cap = ends.capacity();
                 ends_ptr = ends.as_mut_ptr();
@@ -988,23 +978,23 @@ pub fn try_parse_quoted_prefix<const DELIMITER: u8, const CHECK_FIELD_LIMIT: boo
             ends_len += 1;
 
             if after_quote < len {
-                // SAFETY: `after_quote < len`.
-                let next_byte = unsafe { *ptr.add(after_quote) };
+                let next_byte = input[after_quote];
                 if next_byte == DELIMITER {
                     location = after_quote + 1;
+                    // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "the offset of a false field_done result is discarded by Some((_, false)); location already holds the next field offset")]
                     break Some((0, false));
                 }
                 if next_byte == b'\n' {
                     break Some((after_quote + 1, true));
                 }
                 if next_byte == b'\r' && after_quote + 1 < len {
-                    // SAFETY: `after_quote + 1 < len`.
-                    let followed_by_nl = unsafe { *ptr.add(after_quote + 1) } == b'\n';
+                    let followed_by_nl = input[after_quote + 1] == b'\n';
                     if followed_by_nl {
                         break Some((after_quote + 2, true));
                     }
                 }
             }
+            // #[gamma::skip(loop.break_value_default, reason = "Option::default() is None, exactly the value already returned here")]
             break None;
         };
 
@@ -1534,13 +1524,6 @@ unsafe fn try_parse_quoted_record_x86_clmul<const DELIMITER: u8, const CHECK_FIE
 /// structural block scanner. On `None`, `output` may contain partial output
 /// that the caller clears.
 #[inline(never)]
-#[cfg_attr(
-    all(target_arch = "x86_64", target_feature = "sse2"),
-    expect(
-        clippy::cast_ptr_alignment,
-        reason = "SSE2 unaligned loads and unaligned short copies accept arbitrary byte pointers"
-    )
-)]
 pub fn try_parse_quoted_record<const DELIMITER: u8, const CHECK_FIELD_LIMIT: bool>(
     input: &[u8],
     output: &mut RecordStorage,
@@ -1551,34 +1534,65 @@ pub fn try_parse_quoted_record<const DELIMITER: u8, const CHECK_FIELD_LIMIT: boo
     const {
         assert_kernel_delimiter(DELIMITER);
     }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let len = input.len().min(max_record_bytes);
+        if len >= 128
+            && x86_has_all(
+                X86_FEAT_AVX2
+                    | X86_FEAT_BMI1
+                    | X86_FEAT_BMI2
+                    | X86_FEAT_POPCNT
+                    | X86_FEAT_PCLMULQDQ,
+            )
+        {
+            let orig_bytes_len = output.bytes_len();
+            let orig_ends_len = output.len();
+            // SAFETY: `x86_has_all` proved AVX2, BMI1, BMI2, POPCNT, and PCLMULQDQ.
+            if let Some(parsed) = unsafe {
+                try_parse_quoted_record_x86_clmul::<DELIMITER, CHECK_FIELD_LIMIT>(
+                    input,
+                    len,
+                    output,
+                    max_field_bytes,
+                    max_fields,
+                )
+            } {
+                return Some(parsed);
+            }
+            output.truncate_storage(orig_ends_len, orig_bytes_len);
+        }
+    }
+
+    try_parse_quoted_record_portable::<DELIMITER, CHECK_FIELD_LIMIT>(
+        input,
+        output,
+        max_record_bytes,
+        max_field_bytes,
+        max_fields,
+    )
+}
+
+#[inline(never)]
+#[cfg_attr(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    expect(
+        clippy::cast_ptr_alignment,
+        reason = "SSE2 unaligned loads and unaligned short copies accept arbitrary byte pointers"
+    )
+)]
+fn try_parse_quoted_record_portable<const DELIMITER: u8, const CHECK_FIELD_LIMIT: bool>(
+    input: &[u8],
+    output: &mut RecordStorage,
+    max_record_bytes: usize,
+    max_field_bytes: usize,
+    max_fields: usize,
+) -> Option<(usize, bool)> {
     let len = input.len().min(max_record_bytes);
     if len == 0 {
+        // #[gamma::skip(return_value.default, reason = "Option::default() is None, exactly the value already returned here")]
         return None;
     }
-
-    #[cfg(target_arch = "x86_64")]
-    if len >= 128
-        && x86_has_all(
-            X86_FEAT_AVX2 | X86_FEAT_BMI1 | X86_FEAT_BMI2 | X86_FEAT_POPCNT | X86_FEAT_PCLMULQDQ,
-        )
-    {
-        let orig_bytes_len = output.bytes_len();
-        let orig_ends_len = output.len();
-        // SAFETY: `x86_has_all` proved AVX2, BMI1, BMI2, POPCNT, and PCLMULQDQ.
-        if let Some(parsed) = unsafe {
-            try_parse_quoted_record_x86_clmul::<DELIMITER, CHECK_FIELD_LIMIT>(
-                input,
-                len,
-                output,
-                max_field_bytes,
-                max_fields,
-            )
-        } {
-            return Some(parsed);
-        }
-        output.truncate_storage(orig_ends_len, orig_bytes_len);
-    }
-
     let ptr = input.as_ptr();
 
     let (bytes, ends) = output.parts_mut();
@@ -1609,10 +1623,10 @@ pub fn try_parse_quoted_record<const DELIMITER: u8, const CHECK_FIELD_LIMIT: boo
     let mut location: usize = 0;
     let result = loop {
         if location >= len {
+            // #[gamma::skip(loop.break_value_default, reason = "Option::default() is None, exactly the value already returned here")]
             break None;
         }
-        // SAFETY: `location < len`.
-        if unsafe { *ptr.add(location) } == b'"' {
+        if input[location] == b'"' {
             let mut field_bytes_left = max_field_bytes;
             let mut segment_start = location + 1;
             let mut cursor = segment_start;
@@ -1669,6 +1683,7 @@ pub fn try_parse_quoted_record<const DELIMITER: u8, const CHECK_FIELD_LIMIT: boo
                     // SAFETY: `cursor <= len`.
                     let remaining = unsafe { input.get_unchecked(cursor..len) };
                     let Some(rel) = find1_near(b'"', remaining) else {
+                        // #[gamma::skip(loop.break_value_default, reason = "Option::default() is None, exactly the value already returned here")]
                         break None;
                     };
                     cursor + rel
@@ -1676,10 +1691,12 @@ pub fn try_parse_quoted_record<const DELIMITER: u8, const CHECK_FIELD_LIMIT: boo
 
                 let seg_len = at - segment_start;
                 if !consume_field_raw_bytes(&mut field_bytes_left, seg_len, CHECK_FIELD_LIMIT) {
+                    // #[gamma::skip(loop.break_value_default, reason = "Option::default() is None, exactly the value already returned here")]
                     break None;
                 }
                 if bytes_cap - bytes_len < seg_len + 1 {
                     // SAFETY: `bytes_len` initialized bytes; grow capacity before writing.
+                    // #[gamma::skip(call_result.default, reason = "default_after preserves this call and its unit result is already Default")]
                     unsafe { reserve_packed_bytes(bytes, bytes_len, seg_len + 64) };
                     bytes_cap = bytes.capacity();
                     bytes_ptr = bytes.as_mut_ptr();
@@ -1696,9 +1713,9 @@ pub fn try_parse_quoted_record<const DELIMITER: u8, const CHECK_FIELD_LIMIT: boo
                 bytes_len += seg_len;
 
                 let after_quote = at + 1;
-                // SAFETY: `after_quote < len` checked before dereference.
-                if after_quote < len && unsafe { *ptr.add(after_quote) } == b'"' {
+                if after_quote < len && input[after_quote] == b'"' {
                     if !consume_field_raw_bytes(&mut field_bytes_left, 2, CHECK_FIELD_LIMIT) {
+                        // #[gamma::skip(loop.break_value_default, reason = "Option::default() is None, exactly the value already returned here")]
                         break None;
                     }
                     // SAFETY: `bytes_cap - bytes_len >= 1`.
@@ -1706,16 +1723,20 @@ pub fn try_parse_quoted_record<const DELIMITER: u8, const CHECK_FIELD_LIMIT: boo
                         bytes_ptr.add(bytes_len).write(b'"');
                     }
                     bytes_len += 1;
+                    // #[gamma::skip(literal.int_to_zero, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
+                    // #[gamma::skip(stmt.delete_assign, tag = "outofmem", reason = "written by cargo gamma suppress 2026-12-11")]
                     cursor = at + 2;
                     segment_start = cursor;
                     continue;
                 }
 
                 if ends_len >= max_fields {
+                    // #[gamma::skip(loop.break_value_default, reason = "Option::default() is None, exactly the value already returned here")]
                     break None;
                 }
                 if ends_len == ends_cap {
                     // SAFETY: `ends_len` initialized elements; grow capacity before writing.
+                    // #[gamma::skip(call_result.default, reason = "default_after preserves this call and its unit result is already Default")]
                     unsafe { reserve_packed_ends(ends, ends_len, 16) };
                     ends_cap = ends.capacity();
                     ends_ptr = ends.as_mut_ptr();
@@ -1727,23 +1748,24 @@ pub fn try_parse_quoted_record<const DELIMITER: u8, const CHECK_FIELD_LIMIT: boo
                 ends_len += 1;
 
                 if after_quote < len {
-                    // SAFETY: `after_quote < len`.
-                    let next_byte = unsafe { *ptr.add(after_quote) };
+                    let next_byte = input[after_quote];
                     if next_byte == DELIMITER {
                         location = after_quote + 1;
+                        // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "the offset of a false field_done result is discarded by Some((_, false)); location already holds the next field offset")]
                         break Some((0, false));
                     }
                     if next_byte == b'\n' {
                         break Some((after_quote + 1, true));
                     }
                     if next_byte == b'\r' && after_quote + 1 < len {
-                        // SAFETY: `after_quote + 1 < len`.
-                        let followed_by_nl = unsafe { *ptr.add(after_quote + 1) } == b'\n';
+                        let followed_by_nl = input[after_quote + 1] == b'\n';
                         if followed_by_nl {
+                            // #[gamma::skip(literal.bool_flip, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                             break Some((after_quote + 2, true));
                         }
                     }
                 }
+                // #[gamma::skip(loop.break_value_default, reason = "Option::default() is None, exactly the value already returned here")]
                 break None;
             };
 
@@ -1916,35 +1938,35 @@ pub fn try_parse_quoted_record<const DELIMITER: u8, const CHECK_FIELD_LIMIT: boo
             // SAFETY: `location <= len`.
             let remaining = unsafe { input.get_unchecked(location..len) };
             let Some(rel) = find3_near(DELIMITER, b'"', b'\n', remaining) else {
+                // #[gamma::skip(loop.break_value_default, reason = "Option::default() is None, exactly the value already returned here")]
                 break None;
             };
             location + rel
         };
 
-        // SAFETY: `at < len`.
-        let byte = unsafe { *ptr.add(at) };
+        let byte = input[at];
         if byte == b'"' {
+            // #[gamma::skip(loop.break_value_default, reason = "Option::default() is None, exactly the value already returned here")]
             break None;
         }
         let is_nl = byte == b'\n';
-        let field_end = if is_nl
-            && at > location
-            // SAFETY: `at > location` and `at < len`.
-            && unsafe { *ptr.add(at - 1) } == b'\r'
-        {
+        let field_end = if is_nl && at > location && input[at - 1] == b'\r' {
             at - 1
         } else {
             at
         };
         let flen = field_end - location;
         if CHECK_FIELD_LIMIT && flen > max_field_bytes {
+            // #[gamma::skip(loop.break_value_default, reason = "Option::default() is None, exactly the value already returned here")]
             break None;
         }
         if ends_len >= max_fields {
+            // #[gamma::skip(loop.break_value_default, reason = "Option::default() is None, exactly the value already returned here")]
             break None;
         }
         if bytes_cap - bytes_len < flen {
             // SAFETY: `bytes_len` initialized bytes; grow capacity before writing.
+            // #[gamma::skip(call_result.default, reason = "default_after preserves this call and its unit result is already Default")]
             unsafe { reserve_packed_bytes(bytes, bytes_len, flen + 64) };
             bytes_cap = bytes.capacity();
             bytes_ptr = bytes.as_mut_ptr();
@@ -1961,10 +1983,13 @@ pub fn try_parse_quoted_record<const DELIMITER: u8, const CHECK_FIELD_LIMIT: boo
         bytes_len += flen;
         if ends_len == ends_cap {
             // SAFETY: `ends_len` initialized elements; grow capacity before writing.
+            // #[gamma::skip(call_result.default, reason = "default_after preserves this call and its unit result is already Default")]
             unsafe { reserve_packed_ends(ends, ends_len, 16) };
             ends_cap = ends.capacity();
             ends_ptr = ends.as_mut_ptr();
         }
+        #[cfg(test)]
+        assert!(ends_len < ends.capacity());
         // SAFETY: `ends_len < ends_cap`.
         unsafe {
             ends_ptr.add(ends_len).write(bytes_len);
@@ -2056,11 +2081,14 @@ pub fn try_parse_record<const DELIMITER: u8, const CHECK_FIELD_LIMIT: bool>(
                 let segment = unsafe { input.get_unchecked(segment_start..at) };
                 if !consume_field_raw_bytes(&mut field_bytes_left, segment.len(), CHECK_FIELD_LIMIT)
                 {
+                    // #[gamma::skip(return_value.default, reason = "Option::default() is None, exactly the value already returned here")]
                     return None;
                 }
+                // #[gamma::skip(call_result.default, reason = "default_after preserves this append and its unit result is already Default")]
                 append_segment(bytes, segment);
                 if input.get(at + 1) == Some(&b'"') {
                     if !consume_field_raw_bytes(&mut field_bytes_left, 2, CHECK_FIELD_LIMIT) {
+                        // #[gamma::skip(return_value.default, reason = "Option::default() is None, exactly the value already returned here")]
                         return None;
                     }
                     bytes.push(b'"');
@@ -2070,9 +2098,11 @@ pub fn try_parse_record<const DELIMITER: u8, const CHECK_FIELD_LIMIT: bool>(
                     cursor = at + 2;
                     segment_start = cursor;
                     // gamma::skip(loop.continue_to_break, reason = "mutation causes non-termination or unbounded resource use")
+                    // #[gamma::skip(loop.continue_to_break, reason = "interrupted campaign: timeout or out of memory")]
                     continue;
                 }
                 if !finish_field(bytes, ends, max_fields) {
+                    // #[gamma::skip(return_value.default, reason = "Option::default() is None, exactly the value already returned here")]
                     return None;
                 }
                 let after_quote = at + 1;
@@ -2085,6 +2115,7 @@ pub fn try_parse_record<const DELIMITER: u8, const CHECK_FIELD_LIMIT: bool>(
                     Some(b'\r') if input.get(after_quote + 1) == Some(&b'\n') => {
                         return Some(after_quote + 2);
                     }
+                    // #[gamma::skip(return_value.default, reason = "Option::default() is None, exactly the value already returned here")]
                     _ => return None,
                 }
             }
@@ -2095,13 +2126,18 @@ pub fn try_parse_record<const DELIMITER: u8, const CHECK_FIELD_LIMIT: bool>(
             // SAFETY: the search result is inside `remaining`.
             let byte = unsafe { *input.get_unchecked(at) };
             if byte == b'"' {
+                // #[gamma::skip(return_value.default, reason = "Option::default() is None, exactly the value already returned here")]
                 return None;
             }
             let field_end = if byte == b'\n'
                 && at > location
                 // SAFETY: `at > location` and the search proved `at` in bounds.
-                && unsafe { *input.get_unchecked(at - 1) } == b'\r'
-            {
+                && {
+                    #[cfg(test)]
+                    assert!(at > 0, "a CR lookbehind needs a preceding input byte");
+                    // SAFETY: the preceding guards prove this byte is in the input.
+                    (unsafe { *input.get_unchecked(at - 1) }) == b'\r'
+                } {
                 at - 1
             } else {
                 at
@@ -2109,10 +2145,13 @@ pub fn try_parse_record<const DELIMITER: u8, const CHECK_FIELD_LIMIT: bool>(
             // SAFETY: `location <= field_end <= at < input.len()`.
             let segment = unsafe { input.get_unchecked(location..field_end) };
             if CHECK_FIELD_LIMIT && segment.len() > max_field_bytes {
+                // #[gamma::skip(return_value.default, reason = "Option::default() is None, exactly the value already returned here")]
                 return None;
             }
+            // #[gamma::skip(call_result.default, reason = "default_after preserves this append and its unit result is already Default")]
             append_segment(bytes, segment);
             if !finish_field(bytes, ends, max_fields) {
+                // #[gamma::skip(return_value.default, reason = "Option::default() is None, exactly the value already returned here")]
                 return None;
             }
             location = at + 1;
@@ -2245,8 +2284,11 @@ pub fn try_parse_default_borrowed_record_bounded(
         input,
         record_start,
         storage,
+        // #[gamma::skip(expr.decrement, tag = "equivalent", reason = "a Rust slice has at most isize::MAX bytes, so usize::MAX minus one still cannot bound its record length")]
         usize::MAX,
+        // #[gamma::skip(expr.decrement, tag = "equivalent", reason = "a field's raw width is at most the isize::MAX-byte input slice, strictly below usize::MAX minus one")]
         usize::MAX,
+        // #[gamma::skip(expr.decrement, tag = "equivalent", reason = "at most input length plus one fields can occur, still no more than usize::MAX minus one")]
         usize::MAX,
     )
 }
@@ -2281,6 +2323,7 @@ fn try_parse_default_borrowed_record_impl<const CHECK_LIMITS: bool>(
     }
 
     loop {
+        // #[gamma::skip(logical.and_remove_left, tag = "equivalent", reason = "the only unchecked caller supplies usize::MAX fields, which no valid input slice or span vector can reach")]
         if CHECK_LIMITS && fields_added == max_fields {
             bail!(BorrowedQuoted::Unsupported);
         }
@@ -2325,9 +2368,12 @@ fn try_parse_default_borrowed_record_impl<const CHECK_LIMITS: bool>(
                 // gamma::skip(assign_value.default, reason = "mutation causes non-termination or unbounded resource use")
                 // gamma::skip(arith.add_to_sub, reason = "mutation causes non-termination or unbounded resource use")
                 // gamma::skip(literal.int_to_zero, reason = "mutation causes non-termination or unbounded resource use")
+                // #[gamma::skip(stmt.delete_assign, reason = "interrupted campaign: timeout or out of memory")]
+                // #[gamma::skip(literal.int_to_zero, reason = "interrupted campaign: timeout or out of memory")]
                 cursor = quote + 2;
                 segment_start = cursor;
             };
+            // #[gamma::skip(logical.and_remove_left, tag = "equivalent", reason = "the only unchecked caller supplies usize::MAX bytes; the raw quoted field is within an isize::MAX-byte slice")]
             if CHECK_LIMITS && closing + 1 - field_start > max_field_bytes {
                 bail!(BorrowedQuoted::Unsupported);
             }
@@ -2377,6 +2423,7 @@ fn try_parse_default_borrowed_record_impl<const CHECK_LIMITS: bool>(
         }
 
         let Some(relative) = find3_near(b',', b'"', b'\n', &scan[field_start..]) else {
+            // #[gamma::skip(logical.and_remove_left, tag = "equivalent", reason = "the unchecked caller supplies usize::MAX field bytes, so this bounded slice width cannot exceed it")]
             if scan_len < suffix.len() || CHECK_LIMITS && scan.len() - field_start > max_field_bytes
             {
                 bail!(BorrowedQuoted::TooLong);
@@ -2394,6 +2441,7 @@ fn try_parse_default_borrowed_record_impl<const CHECK_LIMITS: bool>(
         let structural = field_start + relative;
         match scan[structural] {
             b',' => {
+                // #[gamma::skip(logical.and_remove_left, tag = "equivalent", reason = "the unchecked caller supplies usize::MAX field bytes, larger than every input-slice field width")]
                 if CHECK_LIMITS && structural - field_start > max_field_bytes {
                     bail!(BorrowedQuoted::Unsupported);
                 }
@@ -2415,6 +2463,7 @@ fn try_parse_default_borrowed_record_impl<const CHECK_LIMITS: bool>(
                 } else {
                     structural
                 };
+                // #[gamma::skip(logical.and_remove_left, tag = "equivalent", reason = "the unchecked caller supplies usize::MAX field bytes, larger than every input-slice field width")]
                 if CHECK_LIMITS && field_end - field_start > max_field_bytes {
                     bail!(BorrowedQuoted::Unsupported);
                 }
@@ -3193,10 +3242,17 @@ unsafe fn try_parse_default_borrowed_plain_simd<const DELIMITER: u8>(
                 return Err(PlainDecline::Quote);
             }
             let mut separators = delimiters & relevant;
+            // #[gamma::skip(cond.always_true, relational.lt_to_le, literal.int_increment, tag = "equivalent", reason = "when at least 64 slots remain, reserve_block_spans only publishes already initialized spans and Vec::reserve(64) cannot allocate; successful publication and decline rollback are unchanged")]
             if spans.capacity() - len < 64 {
                 // SAFETY: the `len` spans before it are initialized.
+                // #[gamma::skip(call_result.default, reason = "default_after preserves this reservation and its unit result is already Default")]
                 unsafe { reserve_block_spans(spans, len) };
             }
+            #[cfg(test)]
+            assert!(
+                spans.capacity() - len >= 64,
+                "a full delimiter block requires 64 writable spans"
+            );
             // SAFETY: at least 64 slots past `len` are reserved, one per separator
             // in the block plus the final field when the block holds the line
             // feed; each is written before `set_len` exposes it.
@@ -3249,6 +3305,8 @@ unsafe fn try_parse_default_borrowed_plain_simd<const DELIMITER: u8>(
             }
             // gamma::skip(stmt.delete_assign, reason = "mutation causes non-termination or unbounded resource use")
             // gamma::skip(literal.int_to_zero, reason = "mutation causes non-termination or unbounded resource use")
+            // #[gamma::skip(stmt.delete_assign, reason = "interrupted campaign: timeout or out of memory")]
+            // #[gamma::skip(literal.int_to_zero, reason = "interrupted campaign: timeout or out of memory")]
             base += 64;
         }
     }
@@ -4140,17 +4198,31 @@ unsafe fn try_parse_default_borrowed_quoted_simd<const DELIMITER: u8, const COUN
     let mut seen_quotes = 0_u64;
     let mut lines = 0;
     let mut padded: Option<[u8; 64]> = None;
+    #[cfg(test)]
+    let mut attempts = 0;
     loop {
         loop {
+            #[cfg(test)]
+            {
+                attempts += 1;
+                assert!(attempts <= 4 * (MAX_BATCHED_RECORD / 64 + 1));
+            }
             if inside == 0 {
                 break;
             }
             if base - record_start >= MAX_BATCHED_RECORD {
                 decline!();
             }
+            #[cfg(test)]
+            assert!(base >= record_start && base - record_start < MAX_BATCHED_RECORD);
             let Some(block) = padded_block(input, base, &mut padded) else {
                 decline!();
             };
+            #[cfg(test)]
+            BORROWED_QUOTED_MASK_WORK.with(|count| {
+                let (full, run) = count.get();
+                count.set((full, run + 1));
+            });
             let (quotes, newlines) = borrowed_quote_run_masks(block, COUNT_LINES);
             let skipped = quotes.trailing_zeros();
             lines += quoted_prefix_lines(newlines, skipped, COUNT_LINES);
@@ -4163,9 +4235,16 @@ unsafe fn try_parse_default_borrowed_quoted_simd<const DELIMITER: u8, const COUN
         if base - record_start >= MAX_BATCHED_RECORD {
             decline!();
         }
+        #[cfg(test)]
+        assert!(base >= record_start && base - record_start < MAX_BATCHED_RECORD);
         let Some(block) = padded_block(input, base, &mut padded) else {
             decline!();
         };
+        #[cfg(test)]
+        BORROWED_QUOTED_MASK_WORK.with(|count| {
+            let (full, run) = count.get();
+            count.set((full + 1, run));
+        });
         let [delimiters, quotes, newlines] = borrowed_masks::<DELIMITER>(block);
         let parity = quote_parity(quotes) ^ inside;
         inside = 0_u64.wrapping_sub(parity >> 63);
@@ -4201,11 +4280,17 @@ unsafe fn try_parse_default_borrowed_quoted_simd<const DELIMITER: u8, const COUN
             let field_end = base + separator_bit.trailing_zeros() as usize;
             let escaped = field_escaped || doubled_quotes & separator_bit.wrapping_sub(1) != 0;
             doubled_quotes &= separator_bit.wrapping_neg();
+            // #[gamma::skip(assign_value.default, tag = "equivalent", reason = "the bool default is exactly the false value being assigned")]
             field_escaped = false;
             // SAFETY: the separators arrive in increasing order, so the range
             // is ordered, and the caller's `accepts_input` bounds both ends.
             let span =
                 unsafe { borrowed_field_span(input, scratch, field_start..field_end, escaped) };
+            #[cfg(test)]
+            assert!(
+                written < added,
+                "quoted separators exceed their reserved span table"
+            );
             // SAFETY: each separator owns one of the `added` reserved slots.
             unsafe { output.add(written).write(span) };
             written += 1;
@@ -4213,6 +4298,11 @@ unsafe fn try_parse_default_borrowed_quoted_simd<const DELIMITER: u8, const COUN
         }
         if finish {
             let field_end = newline - usize::from(carriage_return);
+            #[cfg(test)]
+            assert!(
+                written < added,
+                "the quoted final field needs a reserved span slot"
+            );
             // SAFETY: the final field owns the last reserved slot, and its
             // range is ordered and bounded as for the separator fields.
             unsafe {
@@ -4272,6 +4362,7 @@ fn borrowed_masks<const DELIMITER: u8>(block: &[u8; 64]) -> [u64; 3] {
 #[inline(always)]
 fn quoted_prefix_lines(newlines: u64, skipped: u32, count_lines: bool) -> u64 {
     if !count_lines {
+        // #[gamma::skip(return_value.default, reason = "the explicit u64 zero is exactly Default::default()")]
         return 0;
     }
     let prefix = if skipped == 64 {
@@ -4297,7 +4388,9 @@ fn borrowed_quote_run_masks(block: &[u8; 64], count_lines: bool) -> (u64, u64) {
     } else {
         let quotes = u64::from(byte_mask_avx2::<b'"'>(&halves[0]))
             | (u64::from(byte_mask_avx2::<b'"'>(&halves[1])) << 32);
-        (quotes, 0)
+        (quotes, {
+            0
+        })
     }
 }
 
@@ -4318,10 +4411,14 @@ fn borrowed_masks<const DELIMITER: u8>(block: &[u8; 64]) -> [u64; 3] {
 ))]
 #[inline]
 fn borrowed_quote_run_masks(block: &[u8; 64], count_lines: bool) -> (u64, u64) {
+    // #[gamma::skip(cond.always_true, tag = "equivalent", reason = "the sole caller ignores newline masks when COUNT_LINES is false; computing the additional mask cannot affect output, allocations, or mask-call counts")]
     if count_lines {
         crate::quote_scan::byte_masks_neon(block, *b"\"\n").into()
     } else {
-        (crate::quote_scan::byte_masks_neon(block, *b"\"")[0], 0)
+        (crate::quote_scan::byte_masks_neon(block, *b"\"")[0], {
+            // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "the sole caller never consumes the newline mask when line counting is disabled")]
+            0
+        })
     }
 }
 
@@ -4348,6 +4445,7 @@ fn padded_block<'a, const N: usize>(
         return Some(block);
     }
     if remaining.is_empty() {
+        // #[gamma::skip(return_value.default, reason = "the explicit Option::None is exactly Default::default()")]
         return None;
     }
     Some(padded.insert(padded_tail(remaining)))
@@ -4397,11 +4495,25 @@ unsafe fn borrowed_field_span(
     field: Range<usize>,
     escaped: bool,
 ) -> Span {
+    #[cfg(test)]
+    assert!(
+        field.start <= field.end && field.end <= input.len() && field.start < input.len(),
+        "a borrowed field must lie within readable input"
+    );
     if escaped {
+        #[cfg(test)]
+        assert!(
+            field.end - field.start >= 2
+                && input[field.start] == b'"'
+                && input[field.end - 1] == b'"',
+            "an escaped borrowed field must include both quotes"
+        );
         return unescape_borrowed_field(&input[field.start + 1..field.end - 1], scratch);
     }
     // SAFETY: caller guarantees `field.start < input.len()`.
     let quoted = unsafe { *input.get_unchecked(field.start) } == b'"';
+    #[cfg(test)]
+    assert!(!quoted || field.end - field.start >= 2);
     let trim = usize::from(quoted);
     // SAFETY: a quoted field opens and closes with a quote, so trimming one
     // byte from each end keeps the caller's ordered, bounded range ordered.
@@ -5857,6 +5969,7 @@ unsafe fn try_parse_default_owned_quoted_x86_clmul<
 fn unescape_borrowed_field(content: &[u8], scratch: &mut Vec<u8>) -> Span {
     let scratch_start = scratch.len();
     let clen = content.len();
+    // #[gamma::skip(cond.always_true, relational.lt_to_le, tag = "equivalent", reason = "Vec::reserve(clen) is a no-op whenever clen bytes already fit, including zero; scratch bytes, length, capacity, and allocation count are unchanged")]
     if scratch.capacity() - scratch_start < clen {
         scratch.reserve(clen);
     }
@@ -5873,6 +5986,7 @@ fn unescape_borrowed_field(content: &[u8], scratch: &mut Vec<u8>) -> Span {
             segment_start += relative + 2;
         }
         let rem = clen - segment_start;
+        // #[gamma::skip(cond.always_true, relational.gt_to_ge, tag = "equivalent", reason = "at zero remaining bytes the copy is zero-length and advancing the valid destination pointer by zero changes nothing")]
         if rem > 0 {
             dst.copy_from_nonoverlapping(src.add(segment_start), rem);
             dst = dst.add(rem);
@@ -7893,12 +8007,15 @@ unsafe fn append_reserved(bytes: &mut Vec<u8>, segment: &[u8]) {
 unsafe fn copy_short_nonoverlapping(dst: *mut u8, src: *const u8, len: usize) {
     // SAFETY: caller guarantees valid non-overlapping pointers for `len` bytes.
     unsafe {
+        // #[gamma::skip(cond.always_false, relational.le_to_lt, literal.int_decrement, literal.int_to_one, literal.int_to_zero, reason = "these changes only route additional lengths to the full-length memcpy fallback")]
         if len <= 16 {
+            // #[gamma::skip(relational.ge_to_gt, literal.int_increment, reason = "at length 8 the following two 4-byte endpoint copies cover exactly the same bytes")]
             if len >= 8 {
                 let first = src.cast::<u64>().read_unaligned();
                 let last = src.add(len - 8).cast::<u64>().read_unaligned();
                 dst.cast::<u64>().write_unaligned(first);
                 dst.add(len - 8).cast::<u64>().write_unaligned(last);
+            // #[gamma::skip(relational.ge_to_gt, literal.int_increment, reason = "at length 4 the following two 2-byte endpoint copies cover exactly the same bytes")]
             } else if len >= 4 {
                 let first = src.cast::<u32>().read_unaligned();
                 let last = src.add(len - 4).cast::<u32>().read_unaligned();
@@ -7947,14 +8064,18 @@ unsafe fn push_reserved<T>(values: &mut Vec<T>, value: T) {
 fn append_segment(bytes: &mut Vec<u8>, segment: &[u8]) {
     let len = bytes.len();
     let n = segment.len();
+    // #[gamma::skip(cond.always_true, relational.lt_to_le, tag = "equivalent", reason = "when the segment already fits, extend_from_slice and the inline copy append the identical bytes and length without allocation, including an empty segment")]
     if bytes.capacity() - len < n {
         bytes.extend_from_slice(segment);
         return;
     }
 
+    #[cfg(test)]
+    assert!(n <= bytes.capacity() - len);
     // SAFETY: the capacity check proves the destination range is allocated,
     // and parser input cannot alias caller-owned output through the safe API.
     unsafe {
+        // #[gamma::skip(call_result.default, reason = "default_after preserves this copy and its unit result is already Default")]
         copy_short_nonoverlapping(bytes.as_mut_ptr().add(len), segment.as_ptr(), n);
         bytes.set_len(len + n);
     }
@@ -7970,6 +8091,7 @@ fn consume_field_raw_bytes(
         return true;
     }
     let Some(remaining) = field_bytes_left.checked_sub(added) else {
+        // #[gamma::skip(return_value.default, reason = "the explicit false is exactly bool::default()")]
         return false;
     };
     *field_bytes_left = remaining;
@@ -7979,6 +8101,7 @@ fn consume_field_raw_bytes(
 #[inline(always)]
 fn finish_field(bytes: &[u8], ends: &mut EndOffsets, max_fields: usize) -> bool {
     if ends.len() >= max_fields {
+        // #[gamma::skip(return_value.default, reason = "the explicit false is exactly bool::default()")]
         return false;
     }
     ends.push(bytes.len());
@@ -8038,6 +8161,11 @@ fn quote_parity(mut quotes: u64) -> u64 {
     quotes ^= quotes << 16;
     quotes ^ (quotes << 32)
 }
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[cfg(test)]
+#[path = "record_tests.rs"]
+mod focused_tests;
 
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[cfg(test)]

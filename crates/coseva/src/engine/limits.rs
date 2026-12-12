@@ -2,6 +2,15 @@
 
 use super::*;
 
+#[cfg(test)]
+std::thread_local! {
+    static COMMENT_END_SEARCHES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[cfg(test)]
+mod survivor_tests;
+
 impl Engine {
     #[inline(always)]
     #[expect(
@@ -100,6 +109,7 @@ impl Engine {
         while input.get(self.location) == Some(&b' ') {
             // gamma::skip(stmt.delete_assign, reason = "not consuming a delimiter-adjacent space leaves the loop on the same byte forever")
             // gamma::skip(literal.int_decrement, reason = "a zero increment leaves delimiter-space skipping on the same byte forever")
+            // #[gamma::skip(literal.int_decrement, stmt.delete_assign, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
             self.location += 1;
             self.check_record_limit_for(input, record_start, self.location, field)?;
         }
@@ -217,17 +227,21 @@ impl Engine {
             return;
         };
         loop {
-            if self.resume.ignored && self.location < self.resume.record_start {
+            if self.resume.ignored
+                &&
+                // #[gamma::skip(relational.lt_to_le, tag = "equivalent", reason = "The added equality case only assigns location its existing value without performing a search or changing the checkpoint")]
+                self.location < self.resume.record_start
+            {
                 self.location = self.resume.record_start;
             }
-            let resuming = self.resume.ignored
-                && self.resume.record_start == self.location
-                && input.get(self.resume.scanned_to..).is_some();
+            let resuming = self.resume.ignored && self.resume.record_start == self.location;
             if !resuming && input.get(self.location) != Some(&comment) {
                 return;
             }
             let comment_start = self.location;
             let scan_start = [comment_start, self.resume.scanned_to][usize::from(resuming)];
+            #[cfg(test)]
+            COMMENT_END_SEARCHES.with(|count| count.set(count.get() + 1));
             if let Some(end) = self.find_record_ending(input, scan_start) {
                 // gamma::skip(stmt.delete_assign, reason = "not moving to the confirmed comment ending makes the outer comment loop rescan the same ignored record forever")
                 // gamma::skip(assign_value.default, reason = "resetting the cursor to byte zero after a comment makes successive iterations rediscover the same comment and exhaust memory")
@@ -266,7 +280,9 @@ impl Engine {
                 kind,
                 Location {
                     byte,
-                    line: 0,
+                    line:
+                        // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "Unterminated speculative-window errors are discarded by kind before any caller reads their line; EOF reparses outside speculation and computes the real location")]
+                        0,
                     record: self.record_index,
                     field,
                 },

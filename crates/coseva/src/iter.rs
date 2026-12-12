@@ -85,6 +85,7 @@ impl<P: LineSource + ?Sized, H: BorrowMut<P>> Cursor<'_, P, H> {
     /// Returns `Some(Err(_))` once for a failure.
     fn step(&mut self) -> Option<Result<(), Error>> {
         if self.done {
+            // #[gamma::skip(return_value.default, reason = "Option::default() is exactly None")]
             return None;
         }
         match self.parser.borrow_mut().advance_line(self.predicate) {

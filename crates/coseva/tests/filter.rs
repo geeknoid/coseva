@@ -14,6 +14,24 @@ use coseva::stream::adapters::{IoReader, SliceReader};
 use coseva::{Column, MatchKind};
 
 #[test]
+fn prefix_and_suffix_matches_include_the_entire_field_and_empty_literal_boundary() {
+    for kind in [MatchKind::StartsWith, MatchKind::EndsWith] {
+        for literal in [b"".as_slice(), b"a", b"alpha"] {
+            let predicate = match kind {
+                MatchKind::StartsWith => Predicate::starts_with(0, literal),
+                MatchKind::EndsWith => Predicate::ends_with(0, literal),
+                _ => unreachable!("only prefix and suffix predicates"),
+            };
+            assert!(predicate.matches_field(Some(literal)));
+            assert!(!predicate.matches_field(None));
+            if !literal.is_empty() {
+                assert!(!predicate.matches_field(Some(&literal[..literal.len() - 1])));
+            }
+        }
+    }
+}
+
+#[test]
 fn filtering_keeps_validation_for_discarded_records() -> Result<(), coseva::Error> {
     let predicate = Predicate::equals(0, "yes");
     let format = FormatOptions::CSV;

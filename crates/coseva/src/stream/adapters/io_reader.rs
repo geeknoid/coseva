@@ -97,6 +97,11 @@ impl<R: Read, F: CsvFormat> IoReader<R, F> {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn window_capacity(&self) -> usize {
+        self.window.capacity()
+    }
+
     /// Read the next byte record directly into `output` and reuse its storage.
     ///
     /// Returns `Ok(true)` after reading a record, and `Ok(false)` at EOF.
@@ -168,22 +173,15 @@ impl<R: Read, F: CsvFormat> IoReader<R, F> {
             ColumnKind::Name(name) => {
                 self.ensure_headers()?;
                 let consumed = self.stream.consumed;
-                let filled = self.filled;
+                // Header discovery already consumed and owned the header record.
                 match self
                     .stream
                     .core
-                    .named_filter_column(&self.window[..filled], name.as_bytes())
+                    .named_filter_column(&[], name.as_bytes())
+                    .map_err(|error| rebase(error, consumed))?
                 {
-                    Ok(Some(column)) => column,
-                    Ok(None) => return Ok(false),
-                    Err(error) => {
-                        let error = rebase(error, consumed);
-                        return if error.kind() == ErrorKind::DuplicateHeader {
-                            Err(error)
-                        } else {
-                            Err(self.stream.fail(error))
-                        };
-                    }
+                    Some(column) => column,
+                    None => return Ok(false),
                 }
             }
         };
@@ -302,6 +300,7 @@ impl<R: Read, F: CsvFormat> IoReader<R, F> {
 
     fn ensure_headers(&mut self) -> Result<(), Error> {
         loop {
+            // #[gamma::skip(cond.always_false, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
             if self
                 .stream
                 .step_headers(&self.window[..self.filled], self.eof)?
@@ -342,12 +341,14 @@ impl<R: Read, F: CsvFormat> IoReader<R, F> {
 
     fn compact(&mut self) {
         let anchor = self.stream.core.io_window_anchor();
+        // #[gamma::skip(cond.always_false, tag = "equivalent", reason = "at anchor zero Engine::shift_window returns without work; copying a range onto itself and retaining filled changes no bytes, positions, allocations or I/O")]
         if anchor == 0 {
             return;
         }
         self.stream
             .shift_window(&self.window[..self.filled], anchor);
         let remaining = self.filled - anchor;
+        // #[gamma::skip(cond.always_true, relational.gt_to_ge, reason = "when remaining is zero, anchor equals filled and copy_within copies a valid empty range")]
         if remaining > 0 {
             self.window.copy_within(anchor..self.filled, 0);
         }
@@ -355,7 +356,9 @@ impl<R: Read, F: CsvFormat> IoReader<R, F> {
     }
 
     #[cold]
+    // #[gamma::skip(fn_value.ok, reason = "interrupted campaign: timeout or out of memory")]
     fn refill(&mut self) -> Result<(), Error> {
+        // #[gamma::skip(cond.always_true, cond.negate, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
         if self.eof {
             return Ok(());
         }
@@ -375,6 +378,7 @@ impl<R: Read, F: CsvFormat> IoReader<R, F> {
         loop {
             match self.input.read(&mut self.window[self.filled..]) {
                 Ok(0) => {
+                    // #[gamma::skip(literal.bool_flip, stmt.delete_assign, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                     self.eof = true;
                     return Ok(());
                 }
@@ -395,6 +399,7 @@ impl<R: Read, F: CsvFormat> IoReader<R, F> {
                 }
                 Ok(_) => {
                     let location = self.location();
+                    // #[gamma::skip(result.err_to_ok, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                     return Err(self.stream.fail(Error::io(
                         io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -403,9 +408,11 @@ impl<R: Read, F: CsvFormat> IoReader<R, F> {
                         location,
                     )));
                 }
+                // #[gamma::skip(match_guard.always_true, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) => {
                     let location = self.location();
+                    // #[gamma::skip(result.err_to_ok, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                     return Err(self.stream.fail(Error::io(error, location)));
                 }
             }
@@ -665,3 +672,7 @@ impl<R: Read, F: CsvFormat> LineSource for IoReader<R, F> {
         self.decode_with_mapping(mapping, sink)
     }
 }
+
+#[cfg(test)]
+#[path = "io_reader_tests.rs"]
+mod remediation_tests;

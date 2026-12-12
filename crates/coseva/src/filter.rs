@@ -389,6 +389,23 @@ mod tests {
     use super::Predicate;
 
     #[test]
+    fn specialized_skip_checks_each_runtime_structural_marker() {
+        let markers = *b";'|";
+        for (index, &marker) in markers.iter().enumerate() {
+            let literal = [b'a', marker, b'z'];
+            let predicate = Predicate::contains(0, literal);
+            assert!(!predicate.is_skippable_bytes(markers[0], markers[1], markers[2]));
+            let mut unrelated = markers;
+            unrelated[index] = b'!';
+            assert!(predicate.is_skippable_bytes(unrelated[0], unrelated[1], unrelated[2]));
+        }
+        assert!(!Predicate::equals(0, "").is_skippable_bytes(b';', b'\'', b'|'));
+        for literal in [b"a\rb", b"a\nb"] {
+            assert!(!Predicate::equals(0, literal).is_skippable_bytes(b';', b'\'', b'|'));
+        }
+    }
+
+    #[test]
     fn literals_touching_structural_bytes_are_not_skippable() {
         let structural = *b",\"";
         assert!(Predicate::equals(0, "US").is_skippable(&structural));

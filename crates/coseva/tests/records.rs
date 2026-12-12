@@ -21,6 +21,62 @@ mod common;
 use common::unheaded;
 
 #[test]
+fn borrowed_record_equality_and_hash_distinguish_contents_boundaries_and_partial_nulls() {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    fn hash(value: &impl Hash) -> u64 {
+        let mut state = DefaultHasher::new();
+        value.hash(&mut state);
+        state.finish()
+    }
+
+    let rows = [
+        b"a,b\n".as_slice(),
+        b"a,c\n",
+        b"ab,\n",
+        b",ab\n",
+        b"\"\",\n",
+        b",\"\"\n",
+        b",\n",
+    ];
+    let format = FormatOptions::POSTGRES_COPY_CSV;
+    for (i, &left) in rows.iter().enumerate() {
+        for (j, &right) in rows.iter().enumerate() {
+            let mut first =
+                SliceReader::with_options(left, format, ParseOptions::new().headers(Headers::None))
+                    .expect("format");
+            let mut second = SliceReader::with_options(
+                right,
+                format,
+                ParseOptions::new().headers(Headers::None),
+            )
+            .expect("format");
+            let mut first_line = first.next_line().expect("parse").expect("row");
+            let mut second_line = second.next_line().expect("parse").expect("row");
+            let first_record = first_line.record().expect("fields");
+            let second_record = second_line.record().expect("fields");
+            assert_eq!(first_record == second_record, i == j);
+            assert_eq!(hash(&first_record) == hash(&second_record), i == j);
+        }
+    }
+}
+
+#[test]
+fn field_count_error_hashes_include_both_expected_and_actual_widths() {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    let mut hashes = HashSet::new();
+    for expected in [1, 2, 9] {
+        for actual in [0, 3, 10] {
+            let kind = ErrorKind::FieldCountMismatch { expected, actual };
+            let mut state = DefaultHasher::new();
+            kind.hash(&mut state);
+            assert!(hashes.insert(state.finish()), "{kind}");
+        }
+    }
+}
+
+#[test]
 fn decoding_into_an_option_preserves_the_difference_between_empty_and_null() {
     let mut legacy = ByteRecord::new();
     legacy.push_field(b"value");
@@ -1036,6 +1092,139 @@ fn floats_and_addresses_parse_scalar_values() {
     assert_eq!(char::from_bytes("é".as_bytes()), Ok('é'));
     assert_eq!(Ipv4Addr::from_bytes(b"127.0.0.1"), Ok(Ipv4Addr::LOCALHOST));
     assert_eq!(kind::<f64>(b"not a float"), ErrorKind::InvalidValue);
+}
+
+#[test]
+fn float_rounding_and_signed_zero_agree_at_fast_path_exponent_boundaries() {
+    for significand in [
+        "0",
+        "-0",
+        "+0.0",
+        "1.23456789012345",
+        "-9.87654321098765",
+        "9007199254740991",
+        "16777215",
+        "0.000000123456789",
+    ] {
+        for exponent in [
+            -325, -324, -309, -308, -100, -23, -22, -11, -10, -1, 0, 1, 10, 11, 22, 23, 38, 39,
+            100, 308, 309,
+        ] {
+            for marker in ['e', 'E'] {
+                let input = format!("{significand}{marker}{exponent:+}");
+                let expected64: f64 = input.parse().expect("valid decimal");
+                let expected32: f32 = input.parse().expect("valid decimal");
+                assert_eq!(
+                    f64::from_bytes(input.as_bytes())
+                        .expect("valid f64")
+                        .to_bits(),
+                    expected64.to_bits(),
+                    "{input}",
+                );
+                assert_eq!(
+                    f32::from_bytes(input.as_bytes())
+                        .expect("valid f32")
+                        .to_bits(),
+                    expected32.to_bits(),
+                    "{input}",
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn malformed_float_exponents_and_fractions_return_errors_without_panicking() {
+    for input in [
+        b".".as_slice(),
+        b"+.",
+        b"-.",
+        b".e1",
+        b"1e-",
+        b"1.e+",
+        b"1e-2x",
+        b"1.2.3",
+        b"1e++3",
+        b"\xff",
+        b"12345678901234567890123456789012345x",
+    ] {
+        assert_eq!(
+            f32::from_bytes(input),
+            Err(ErrorKind::InvalidValue),
+            "{input:?}"
+        );
+        assert_eq!(
+            f64::from_bytes(input),
+            Err(ErrorKind::InvalidValue),
+            "{input:?}"
+        );
+    }
+}
+
+#[test]
+fn missing_borrowed_text_reports_the_requested_field_without_panicking() {
+    let error =
+        <&str as DecodeField<'_>>::decode_field(None, 7, "customer").expect_err("missing text");
+    assert_eq!(error.kind(), ErrorKind::EmptyField);
+    assert_eq!(error.location().field, 7);
+    assert_eq!(error.field_name(), Some("customer"));
+}
+
+#[cfg(feature = "compact_str")]
+#[test]
+fn compact_text_decode_errors_preserve_the_target_and_field_identity() {
+    use compact_str::CompactString;
+
+    let mut target = CompactString::from("retained");
+    for input in [None, Some(b"\xff".as_slice())] {
+        let error = target
+            .decode_field_into(input, 9, "compact")
+            .expect_err("missing or invalid compact text");
+        assert_eq!(error.location().field, 9);
+        assert_eq!(error.field_name(), Some("compact"));
+        assert_eq!(target, "retained");
+    }
+    let error = <CompactString as DecodeField<'_>>::decode_field(None, 4, "name")
+        .expect_err("missing compact text");
+    assert_eq!(error.kind(), ErrorKind::EmptyField);
+    assert_eq!(error.location().field, 4);
+    assert_eq!(error.field_name(), Some("name"));
+}
+
+#[test]
+fn combining_recovery_switches_enables_only_the_requested_relaxations() {
+    use coseva::config::{Recovery, Syntax};
+
+    for assigned in [false, true] {
+        let recovery = if assigned {
+            let mut recovery = Recovery::QUOTING;
+            recovery |= Recovery::UNQUOTED_QUOTES;
+            recovery
+        } else {
+            Recovery::QUOTING | Recovery::UNQUOTED_QUOTES
+        };
+        let format = FormatOptions::CSV.syntax(Syntax::Compatible(recovery));
+        let input = b"\"a,b\",c\"d\n";
+        let mut reader =
+            SliceReader::with_options(input, format, ParseOptions::new().headers(Headers::None))
+                .expect("valid recovery policy");
+        let mut line = reader.next_line().expect("read").expect("record");
+        let record = line.record().expect("both selected relaxations apply");
+        assert_eq!(record.iter().collect::<Vec<_>>(), [b"a,b", b"c\"d"]);
+        let mut reader = SliceReader::with_options(
+            b"\"a\" x,b\n",
+            format,
+            ParseOptions::new().headers(Headers::None),
+        )
+        .expect("valid recovery policy");
+        let error = reader
+            .next_line()
+            .expect("position")
+            .expect("record")
+            .record()
+            .expect_err("trailing whitespace recovery was not selected");
+        assert_eq!(error.kind(), ErrorKind::UnexpectedByteAfterQuote(b' '));
+    }
 }
 
 /// Floats bypass `FromStr` entirely, so every accepted form, every

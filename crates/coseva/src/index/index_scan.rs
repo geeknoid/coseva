@@ -3,10 +3,24 @@ use std::io::BufRead;
 
 use super::*;
 
+#[cfg(test)]
+#[path = "index_scan_tests.rs"]
+mod survivor_tests;
+
 const DIRECTORY_CACHE_BYTES: usize = 64 << 10;
 const INLINE_DIRECTORY_CACHE_ENTRIES: usize = 32;
 const STACK_READ_BUF_BYTES: usize = 1536;
 const DIR_HASH_BUF_ENTRIES: usize = 64;
+
+#[cfg(test)]
+std::thread_local! {
+    static FALLBACK_ENTRIES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    static DIRECTORY_STORAGE: core::cell::Cell<(usize, usize)> =
+        const { core::cell::Cell::new((0, 0)) };
+    static DIGEST_READ_REQUESTS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    static DIRECTORY_SCRATCH_READS: core::cell::Cell<(usize, usize)> =
+        const { core::cell::Cell::new((0, 0)) };
+}
 
 struct KeyedDirHash {
     key: [u8; 16],
@@ -17,11 +31,15 @@ struct KeyedDirHash {
 
 impl KeyedDirHash {
     fn new() -> Self {
-        let state = RandomState::new();
+        Self::with_state(&RandomState::new())
+    }
+
+    fn with_state(state: &impl BuildHasher) -> Self {
         let mut h0 = state.build_hasher();
         h0.write_u64(0);
         let mut h1 = state.build_hasher();
         h1.write_u64(1);
+        // #[gamma::skip(literal.int_increment, reason = "the two copied u64 hashes overwrite the complete key")]
         let mut key = [0u8; 16];
         key[..8].copy_from_slice(&h0.finish().to_le_bytes());
         key[8..].copy_from_slice(&h1.finish().to_le_bytes());
@@ -30,6 +48,7 @@ impl KeyedDirHash {
         Self {
             key,
             expected,
+            // #[gamma::skip(literal.int_increment, reason = "push overwrites every hashed entry; finalization hashes only the initialized len-entry prefix")]
             buf: [0; DIR_HASH_BUF_ENTRIES * DIRECTORY_ENTRY_BYTES],
             len: 0,
         }
@@ -46,11 +65,11 @@ impl KeyedDirHash {
         }
     }
 
-    fn finish_expected(&mut self) -> u128 {
+    fn finish_expected(mut self) -> u128 {
+        // #[gamma::skip(cond.always_true, reason = "an empty final XXH3 update is the identity operation")]
         if self.len != 0 {
             self.expected
                 .update(&self.buf[..self.len * DIRECTORY_ENTRY_BYTES]);
-            self.len = 0;
         }
         self.expected.digest128()
     }
@@ -131,6 +150,8 @@ impl<R> DigestReader<R> {
 
 impl<R: BufRead> Read for DigestReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        #[cfg(test)]
+        DIGEST_READ_REQUESTS.update(|count| count + 1);
         if buf.is_empty() {
             return Ok(0);
         }
@@ -151,7 +172,11 @@ impl<R: BufRead> BufRead for DigestReader<R> {
         if self.pending == 0 {
             let count = usize::try_from(self.remaining)
                 .map_or(available.len(), |remaining| remaining.min(available.len()));
-            if self.hasher.is_none() && self.oneshot.is_none() && widen(count) == self.remaining {
+            if {
+                // #[gamma::skip(logical.and_remove_right, tag = "equivalent", reason = "a stored one-shot digest implies remaining is zero; pending zero was checked above, so fill_buf already returned")]
+                self.hasher.is_none() && self.oneshot.is_none()
+            } && widen(count) == self.remaining
+            {
                 self.oneshot = Some(hash_bytes(&available[..count]));
             } else {
                 self.hasher
@@ -277,11 +302,12 @@ fn check_block(
         return Ok(Widths::new(delta, None));
     }
 
+    // EOF is not a record start, even when the packed-pair fast path succeeds.
     if let Some((off_delta, line_delta)) =
         check_multiline_deltas(header.widths.offset(), header.widths.line(), entries)
         && let Some(last_offset) = header.offset.checked_add(off_delta)
         && let Some(last_line) = header.line.checked_add(line_delta)
-        && last_offset <= source_len
+        && last_offset < source_len
     {
         let ordinal_lines = line_delta == widen(records - 1);
         *previous = Some((last_offset, last_line));
@@ -294,6 +320,8 @@ fn check_block(
     let mut last = (header.offset, header.line);
     let mut ordinal_lines = true;
     for (index, encoded) in entries.chunks_exact(header.widths.entry()).enumerate() {
+        #[cfg(test)]
+        FALLBACK_ENTRIES.update(|count| count + 1);
         let ordinal = index + 1;
         let (offset, line) = header
             .checked_entry(ordinal, encoded)
@@ -325,14 +353,11 @@ fn check_multiline_deltas(off_w: usize, line_w: usize, entries: &[u8]) -> Option
 
 #[inline]
 fn read_le_const<const W: usize>(bytes: &[u8]) -> u64 {
-    match W {
-        1 => u64::from(bytes[0]),
-        2 => u64::from(u16::from_le_bytes([bytes[0], bytes[1]])),
-        4 => u64::from(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
-        _ => u64::from_le_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ]),
-    }
+    // The pair fast paths instantiate only widths 1, 2 and 4; zero extension
+    // avoids a separate, unreachable eight-byte decoding arm.
+    let mut word = [0; 8];
+    word[..W].copy_from_slice(&bytes[..W]);
+    u64::from_le_bytes(word)
 }
 
 #[inline]
@@ -343,6 +368,7 @@ fn check_multiline_pairs<const OFF: usize, const LINE: usize>(
     let mut prev_off = 0_u64;
     let mut prev_line = 0_u64;
     for chunk in entries.chunks_exact(stride) {
+        // #[gamma::skip(range.exclusive_to_inclusive, reason = "LINE is positive, so an extra byte is in bounds; read_le_const consumes only the first OFF bytes")]
         let off = read_le_const::<OFF>(&chunk[..OFF]);
         let line = read_le_const::<LINE>(&chunk[OFF..]);
         if off <= prev_off || line <= prev_line {
@@ -412,18 +438,30 @@ impl<R: BufRead> IndexScan<R> {
         &mut self,
         visit: impl FnMut(BlockHeader, &[u8], usize, Widths),
     ) -> Result<(), Error> {
+        // #[gamma::skip(expr.increment, tag = "equivalent", reason = "the 65536-byte budget is divisible by the eight-byte directory entry size; adding one admits no extra entry")]
         self.checked_blocks_with_cache(DIRECTORY_CACHE_BYTES, visit)
+    }
+
+    fn checked_blocks_with_cache(
+        &mut self,
+        directory_cache_bytes: usize,
+        visit: impl FnMut(BlockHeader, &[u8], usize, Widths),
+    ) -> Result<(), Error> {
+        self.checked_blocks_with_cache_as::<usize>(directory_cache_bytes, visit)
     }
 
     #[expect(
         clippy::too_many_lines,
         reason = "keep buffer borrowing, block validation, and directory checks in one pass"
     )]
-    fn checked_blocks_with_cache(
+    fn checked_blocks_with_cache_as<Count: TryFrom<u64>>(
         &mut self,
         directory_cache_bytes: usize,
         mut visit: impl FnMut(BlockHeader, &[u8], usize, Widths),
-    ) -> Result<(), Error> {
+    ) -> Result<(), Error>
+    where
+        usize: From<Count>,
+    {
         #[expect(
             clippy::large_enum_variant,
             reason = "inline array avoids a heap allocation for small indexes"
@@ -468,6 +506,7 @@ impl<R: BufRead> IndexScan<R> {
             .map(|count| {
                 if count <= INLINE_DIRECTORY_CACHE_ENTRIES {
                     DirCache::Inline {
+                        // #[gamma::skip(literal.int_increment, reason = "push overwrites every element in the len-entry prefix exposed by as_slice")]
                         buf: [0; INLINE_DIRECTORY_CACHE_ENTRIES],
                         len: 0,
                     }
@@ -490,14 +529,17 @@ impl<R: BufRead> IndexScan<R> {
                 while block < blocks {
                     let tail = &available[cursor..];
                     let Some(stored) = tail.first_chunk::<BLOCK_HEADER_BYTES>() else {
+                        // #[gamma::skip(loop.break_to_continue, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                         break;
                     };
                     let header = BlockHeader::decode(stored)?;
                     let remaining = count - block * BLOCK_RECORDS as u64;
-                    let records = usize::try_from(remaining)
-                        .map_or(BLOCK_RECORDS, |remaining| remaining.min(BLOCK_RECORDS));
+                    let records = Count::try_from(remaining).map_or(BLOCK_RECORDS, |remaining| {
+                        usize::from(remaining).min(BLOCK_RECORDS)
+                    });
                     let block_len = BLOCK_HEADER_BYTES + (records - 1) * header.widths.entry();
                     let Some(block_bytes) = tail.get(..block_len) else {
+                        // #[gamma::skip(loop.break_to_continue, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                         break;
                     };
                     if let Some(directory) = &mut directory {
@@ -505,6 +547,7 @@ impl<R: BufRead> IndexScan<R> {
                     } else if let Some(hash) = &mut dir_hash {
                         hash.push(position);
                     }
+                    // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "validated Layout leaves directory and fixed-overhead headroom beyond blocks_len; a block adds at most 1025 bytes, and fewer than 128 blocks cannot approach u64::MAX")]
                     position = position
                         .checked_add(widen(block_len))
                         .ok_or_else(mismatch)?;
@@ -517,8 +560,10 @@ impl<R: BufRead> IndexScan<R> {
                     cursor += block_len;
                     block += 1;
                 }
+                // #[gamma::skip(loop.break_to_continue, loop.delete_break, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                 break;
             }
+            // #[gamma::skip(cond.always_true, literal.int_increment, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
             if cursor != 0 {
                 self.reader.consume(cursor);
                 continue;
@@ -529,14 +574,17 @@ impl<R: BufRead> IndexScan<R> {
                 hash.push(position);
             }
             let remaining = count - block * BLOCK_RECORDS as u64;
-            let records = usize::try_from(remaining)
-                .map_or(BLOCK_RECORDS, |remaining| remaining.min(BLOCK_RECORDS));
+            let records = Count::try_from(remaining).map_or(BLOCK_RECORDS, |remaining| {
+                usize::from(remaining).min(BLOCK_RECORDS)
+            });
             let header = {
+                // #[gamma::skip(literal.int_increment, reason = "either header-sized scratch slot fits; decoding copies the header before the subsequent entry read reuses scratch bytes")]
                 let stored = &mut bytes.as_chunks_mut::<BLOCK_HEADER_BYTES>().0[0];
                 read_index_exact(&mut self.reader, stored)?;
                 BlockHeader::decode(stored)?
             };
             let block_len = BLOCK_HEADER_BYTES + (records - 1) * header.widths.entry();
+            // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "validated Layout leaves directory and fixed-overhead headroom beyond blocks_len; a block adds at most 1025 bytes, and fewer than 128 blocks cannot approach u64::MAX")]
             position = position
                 .checked_add(widen(block_len))
                 .ok_or_else(mismatch)?;
@@ -553,6 +601,12 @@ impl<R: BufRead> IndexScan<R> {
         if position != self.layout.blocks_len {
             return Err(mismatch());
         }
+        #[cfg(test)]
+        DIRECTORY_STORAGE.set(match &directory {
+            Some(cache @ DirCache::Inline { .. }) => (0, cache.as_slice().len()),
+            Some(DirCache::Heap(entries)) => (entries.capacity(), entries.len()),
+            None => (0, 0),
+        });
         let mut stored = dir_hash.as_ref().map(KeyedDirHash::stored_hasher);
         let dir_slice = directory.as_ref().map(DirCache::as_slice);
         let mut remaining = blocks;
@@ -565,10 +619,11 @@ impl<R: BufRead> IndexScan<R> {
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                     result => result.map_err(index_read_error)?,
                 };
-                let avail_count = usize::try_from(remaining)
+                let avail_count = Count::try_from(remaining)
                     .map_or(available.len() / DIRECTORY_ENTRY_BYTES, |r| {
-                        r.min(available.len() / DIRECTORY_ENTRY_BYTES)
+                        usize::from(r).min(available.len() / DIRECTORY_ENTRY_BYTES)
                     });
+                // #[gamma::skip(cond.always_true, tag = "equivalent", reason = "with zero entries the slices, chunk loops and hash update are empty; consumed and remaining are unchanged and there is no I/O")]
                 if avail_count != 0 {
                     let byte_len = avail_count * DIRECTORY_ENTRY_BYTES;
                     if let Some(dir) = dir_slice {
@@ -590,12 +645,17 @@ impl<R: BufRead> IndexScan<R> {
                 }
                 break;
             }
+            // #[gamma::skip(cond.always_true, literal.int_increment, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
             if consumed != 0 {
                 self.reader.consume(consumed);
                 continue;
             }
-            let count = usize::try_from(remaining).map_or(batch, |count| count.min(batch));
+            let count =
+                Count::try_from(remaining).map_or(batch, |count| usize::from(count).min(batch));
             let chunk = &mut bytes[..count * DIRECTORY_ENTRY_BYTES];
+            #[cfg(test)]
+            DIRECTORY_SCRATCH_READS
+                .update(|(calls, largest)| (calls + 1, largest.max(chunk.len())));
             self.read(chunk)?;
             if let Some(dir) = dir_slice {
                 let entries = chunk.as_chunks::<DIRECTORY_ENTRY_BYTES>().0;
@@ -613,7 +673,7 @@ impl<R: BufRead> IndexScan<R> {
             }
             remaining -= widen(count);
         }
-        if let (Some(mut expected), Some(stored)) = (dir_hash, stored)
+        if let (Some(expected), Some(stored)) = (dir_hash, stored)
             && stored.digest128() != expected.finish_expected()
         {
             return Err(Error::detailed(

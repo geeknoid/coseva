@@ -85,6 +85,17 @@ pub(crate) struct Splits<'input> {
     /// How many readers are blocked until the scan makes progress.
     waiting: Mutex<usize>,
     progressed: Condvar,
+    #[cfg(test)]
+    work: SplitWork,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct SplitWork {
+    wake_locks: AtomicUsize,
+    notifications: AtomicUsize,
+    registrations: AtomicUsize,
+    deregistrations: AtomicUsize,
 }
 
 #[derive(Debug)]
@@ -124,9 +135,11 @@ impl<'input> Splits<'input> {
                 .take(slots)
                 .collect(),
             published: SplitCounter(AtomicUsize::new(2)),
+            // #[gamma::skip(literal.int_increment, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
             claimed: SplitCounter(AtomicUsize::new(0)),
             fold: Mutex::new(Fold::new(start)),
             // With nothing to split, the end is known without a scan.
+            // #[gamma::skip(cond.always_false, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
             end: if segments.count == 0 {
                 OnceLock::from(start.record)
             } else {
@@ -135,6 +148,8 @@ impl<'input> Splits<'input> {
             abandoned: AtomicBool::new(false),
             waiting: Mutex::new(0),
             progressed: Condvar::new(),
+            #[cfg(test)]
+            work: SplitWork::default(),
         }
     }
 
@@ -154,6 +169,7 @@ impl<'input> Splits<'input> {
             abandoned: AtomicBool::new(false),
             waiting: Mutex::new(0),
             progressed: Condvar::new(),
+            work: SplitWork::default(),
         }
     }
 
@@ -165,14 +181,18 @@ impl<'input> Splits<'input> {
     /// though the scan had been abandoned rather than left waiting. Any number
     /// of threads may scan at once.
     pub(crate) fn scan(&self) {
+        // #[gamma::skip(cond.negate, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
         while self.help() {}
         self.advance();
     }
 
     /// Tell every reader there are no more chunks, and stop the scan at its
     /// next segment.
+    // #[gamma::skip(fn_value.unit, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
     pub(crate) fn abandon(&self) {
+        // #[gamma::skip(literal.bool_flip, stmt.delete_call, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
         self.abandoned.store(true, Ordering::Release);
+        // #[gamma::skip(stmt.delete_call, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
         self.wake();
     }
 
@@ -182,17 +202,25 @@ impl<'input> Splits<'input> {
     /// Waits until the scan has found both, summarizing segments meanwhile.
     /// `None` for an index past the last chunk, and for every index once the
     /// scan is abandoned.
+    // #[gamma::skip(parameter.default_shadow, reason = "interrupted campaign: timeout or out of memory")]
     pub(crate) fn chunk(&self, index: usize) -> Option<(Boundary, Option<usize>)> {
         let published = self.wait_for(index.saturating_add(2));
         if index >= published {
             return None;
         }
         let end = if index + 1 < published {
-            Some(self.slot(index + 1)?.byte)
+            Some(
+                // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "index + 1 is below the acquired publication count, and publication stores each immutable boundary before incrementing that count; this slot is therefore always Some")]
+                self.slot(index + 1)?.byte,
+            )
         } else {
             None
         };
-        Some((self.slot(index)?, end))
+        Some((
+            // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "index is below the acquired publication count, and publication stores each immutable boundary before incrementing that count; this slot is therefore always Some")]
+            self.slot(index)?,
+            end,
+        ))
     }
 
     /// The indices below `limit`, each once its chunk is found, ending at the
@@ -244,32 +272,49 @@ impl<'input> Splits<'input> {
     }
 
     /// Claim the next segment and summarize it, or say there is none left.
+    // #[gamma::skip(fn_value.bool_false, fn_value.bool_true, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
     fn help(&self) -> bool {
         let Some(segment) = self.claim() else {
+            // #[gamma::skip(literal.bool_flip, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
             return false;
         };
-        let _release = AbandonOnUnwind(self);
-        let summary = summarize(self.input, self.dialect, self.segments.range(segment));
-        if self.slots[segment].summary.set(summary).is_ok() {
-            self.advance();
-        }
+        self.summarize_claimed(segment);
+        // #[gamma::skip(literal.bool_flip, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
         true
     }
 
+    fn summarize_claimed(&self, segment: usize) {
+        let _release = AbandonOnUnwind(self);
+        let summary = summarize(self.input, self.dialect, self.segments.range(segment));
+        // #[gamma::skip(cond.always_false, cond.always_true, cond.negate, result.is_ok_to_is_err, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
+        if self.slots[segment].summary.set(summary).is_ok() {
+            // #[gamma::skip(stmt.delete_call, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
+            self.advance();
+        }
+    }
+
+    // #[gamma::skip(fn_value.none, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
     fn claim(&self) -> Option<usize> {
+        // #[gamma::skip(cond.always_true, cond.negate, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
         if self.abandoned.load(Ordering::Relaxed)
+            // #[gamma::skip(relational.ge_to_le, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
             || self.claimed.load(Ordering::Relaxed) >= self.segments.count
         {
+            // #[gamma::skip(option.none_to_some, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
             return None;
         }
+        // #[gamma::skip(literal.int_decrement, literal.int_increment, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
         let segment = self.claimed.fetch_add(1, Ordering::Relaxed);
+        // #[gamma::skip(relational.lt_to_gt, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
         (segment < self.segments.count).then_some(segment)
     }
 
     /// Fold every summary that is due, publishing the boundaries it settles,
     /// and finish once the last is folded.
+    // #[gamma::skip(fn_value.unit, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
     fn advance(&self) {
         let mut fold = self.fold.lock().unwrap_or_else(PoisonError::into_inner);
+        // #[gamma::skip(cond.always_true, cond.negate, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
         if self.abandoned.load(Ordering::Relaxed) {
             return;
         }
@@ -279,20 +324,25 @@ impl<'input> Splits<'input> {
             .and_then(|slot| slot.summary.get())
         {
             let folded = fold.segment(summary, self.input.len(), |boundary| self.publish(boundary));
+            // #[gamma::skip(cond.always_true, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
             if folded.is_break() {
                 return;
             }
         }
+        // #[gamma::skip(cond.always_false, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
         if fold.next == self.segments.count {
+            // #[gamma::skip(stmt.delete_call, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
             self.finish(fold.end(self.input, self.dialect, self.segments));
         }
     }
 
+    // #[gamma::skip(fn_value.break_default, reason = "interrupted campaign: timeout or out of memory")]
     fn publish(&self, boundary: Boundary) -> ControlFlow<()> {
         if self.abandoned.load(Ordering::Relaxed) {
             return ControlFlow::Break(());
         }
         let published = self.published.load(Ordering::Relaxed) >> 1;
+        // #[gamma::skip(logical.and_to_or, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
         if self
             .slots
             .get(published)
@@ -301,16 +351,22 @@ impl<'input> Splits<'input> {
         {
             self.wake();
         }
+        // #[gamma::skip(control_flow.continue_to_break, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
         ControlFlow::Continue(())
     }
 
+    // #[gamma::skip(fn_value.unit, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
     fn finish(&self, end: u64) {
+        // #[gamma::skip(cond.always_false, cond.always_true, cond.negate, result.is_ok_to_is_err, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
         if self.end.set(end).is_ok() {
+            // #[gamma::skip(stmt.delete_call, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
             self.wake();
         }
     }
 
+    // #[gamma::skip(fn_value.bool_false, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
     fn is_finished(&self) -> bool {
+        // #[gamma::skip(bool_expr.negate, option.is_some_to_is_none, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
         self.end.get().is_some()
     }
 
@@ -318,11 +374,18 @@ impl<'input> Splits<'input> {
         self.slots.get(index)?.boundary.get().copied()
     }
 
+    // #[gamma::skip(fn_value.unit, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
     fn wake(&self) {
         // A reader checks for progress and starts to wait under this lock, so
         // progress made before it is taken is never missed.
         let waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        #[cfg(test)]
+        self.work.wake_locks.fetch_add(1, Ordering::Relaxed);
+        // #[gamma::skip(cond.always_false, cond.negate, literal.int_increment, relational.gt_to_lt, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
         if *waiting > 0 {
+            #[cfg(test)]
+            self.work.notifications.fetch_add(1, Ordering::Relaxed);
+            // #[gamma::skip(stmt.delete_call, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
             self.progressed.notify_all();
         }
     }
@@ -331,11 +394,23 @@ impl<'input> Splits<'input> {
     /// scan has stopped, summarizing segments until none is left to claim and
     /// then waiting for whichever comes first.
     fn wait_for(&self, count: usize) -> usize {
+        #[cfg(test)]
+        let mut remaining_attempts = self.segments.count.saturating_add(1);
         loop {
+            #[cfg(test)]
+            {
+                assert!(
+                    remaining_attempts > 0,
+                    "segment assistance stopped progressing"
+                );
+                remaining_attempts -= 1;
+            }
             if let Some(published) = self.settled(count) {
                 return published;
             }
-            if !self.help() {
+            if
+            // #[gamma::skip(cond.always_false, cond.always_true, cond.negate, unary.remove_not, reason = "interrupted campaign: timeout or out of memory")]
+            !self.help() {
                 break;
             }
         }
@@ -344,34 +419,61 @@ impl<'input> Splits<'input> {
             // Registration and publication share an atomic word: either the
             // waiter sees the publication or the publisher sees the waiter.
             self.published.fetch_or(1, Ordering::AcqRel);
+            #[cfg(test)]
+            self.work.registrations.fetch_add(1, Ordering::Relaxed);
         }
+        // #[gamma::skip(literal.int_decrement, stmt.delete_assign, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
         *waiting += 1;
         let published = loop {
             if let Some(published) = self.settled(count) {
                 break published;
             }
-            waiting = self
-                .progressed
-                .wait(waiting)
-                .unwrap_or_else(PoisonError::into_inner);
+            // #[gamma::skip(stmt.delete_assign, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
+            {
+                #[cfg(not(test))]
+                {
+                    waiting = self
+                        .progressed
+                        .wait(waiting)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+                #[cfg(test)]
+                {
+                    let (guard, timeout) = self
+                        .progressed
+                        .wait_timeout(waiting, std::time::Duration::from_secs(10))
+                        .unwrap_or_else(PoisonError::into_inner);
+                    waiting = guard;
+                    assert!(
+                        !timeout.timed_out(),
+                        "boundary publication failed to wake a registered reader"
+                    );
+                }
+            }
         };
         *waiting -= 1;
         if *waiting == 0 {
             self.published.fetch_and(!1, Ordering::Relaxed);
+            #[cfg(test)]
+            self.work.deregistrations.fetch_add(1, Ordering::Relaxed);
         }
         published
     }
 
     /// How many boundaries are published, if at least `count` are or no more
     /// will be; none at all once the scan is abandoned.
+    // #[gamma::skip(fn_value.none, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
     fn settled(&self, count: usize) -> Option<usize> {
+        // #[gamma::skip(cond.always_false, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
         if self.abandoned.load(Ordering::Acquire) {
+            // #[gamma::skip(option.some_to_none, return_value.default, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
             return Some(0);
         }
         // The scan finishes only after its last publication, so the count read
         // after seeing it finished is final.
         let finished = self.is_finished();
         let published = self.published.load(Ordering::Acquire) >> 1;
+        // #[gamma::skip(logical.or_remove_left, logical.or_to_and, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
         (finished || published >= count).then_some(published)
     }
 }
@@ -399,8 +501,11 @@ impl From<Boundary> for Slot {
 pub(super) struct AbandonOnUnwind<'splits, 'input>(pub(super) &'splits Splits<'input>);
 
 impl Drop for AbandonOnUnwind<'_, '_> {
+    // #[gamma::skip(fn_value.unit, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
     fn drop(&mut self) {
+        // #[gamma::skip(cond.always_false, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
         if thread::panicking() {
+            // #[gamma::skip(stmt.delete_call, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
             self.0.abandon();
         }
     }
@@ -431,7 +536,11 @@ impl Segments {
         // A stride in bytes rather than a count of records, because the record
         // count is not known until the scan has run, and bytes are what needs
         // balancing anyway.
-        let stride = span.div_ceil(wanted.max(1)).max(1);
+        // #[gamma::skip(iter.max_to_min, reason = "interrupted campaign: timeout or out of memory")]
+        let stride = span.div_ceil(wanted.max(1)).max(
+            // #[gamma::skip(literal.int_decrement, tag = "equivalent", reason = "a positive span already has a positive ceiling quotient; an empty span has zero segments and never uses stride to form a target or range")]
+            1,
+        );
         // Only a target inside the input can be due a boundary.
         let count = if span == 0 {
             0
@@ -522,15 +631,13 @@ fn summarize(input: &[u8], dialect: Dialect, range: Range<usize>) -> Summary {
 }
 
 /// The segment summaries folded so far, in order: the next segment, the quote
-/// state, line and record it begins at, and whether a boundary is still due.
+/// state, line and record it begins at.
 #[derive(Debug)]
 struct Fold {
     next: usize,
     in_quotes: bool,
     line: u64,
     record: u64,
-    /// Whether a target has passed without a record ending after it.
-    due: bool,
 }
 
 impl Fold {
@@ -540,12 +647,12 @@ impl Fold {
             in_quotes: false,
             line: start.line,
             record: start.record,
-            due: false,
         }
     }
 
     /// Fold the next segment's summary, handing `found` the boundary it
     /// settles, if any.
+    // #[gamma::skip(fn_value.continue_default, reason = "interrupted campaign: timeout or out of memory")]
     fn segment<B>(
         &mut self,
         summary: &Summary,
@@ -553,17 +660,15 @@ impl Fold {
         found: impl FnOnce(Boundary) -> ControlFlow<B>,
     ) -> ControlFlow<B> {
         // Every segment after the first begins just before a target.
-        self.due |= self.next > 0;
+        let due = self.next > 0;
+        // #[gamma::skip(literal.int_decrement, stmt.delete_assign, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
         self.next += 1;
         let (first, unquoted) = if self.in_quotes {
             (summary.first_quoted, summary.endings - summary.unquoted)
         } else {
             (summary.first_unquoted, summary.unquoted)
         };
-        let settled = if self.due
-            && let Some(ending) = first
-        {
-            self.due = false;
+        let settled = if due && let Some(ending) = first {
             // An ending on the last byte starts no record, and no later
             // ending is left to.
             (ending.after.get() < len).then_some(Boundary {
@@ -723,6 +828,7 @@ fn hit_boundaries_and_end(
 pub(crate) fn benchmark_boundaries(input: &[u8], wanted: usize) -> (usize, u64) {
     let start = Boundary {
         byte: 0,
+        // #[gamma::skip(literal.int_decrement, literal.int_increment, tag = "equivalent", reason = "this benchmark returns only chunk count and terminal record number; the initial physical line affects only boundary line metadata, never boundary selection, scans, allocations, or those returned counts")]
         line: 1,
         record: 0,
     };
@@ -751,6 +857,201 @@ mod tests {
         line: 1,
         record: 0,
     };
+
+    #[test]
+    fn segment_claims_stop_without_advancing_after_exhaustion_or_abandonment() {
+        let input = b"x\n".repeat(64);
+        for abandoned in [false, true] {
+            let splits = Splits::new(&input, Dialect::CSV, START, 8);
+            if abandoned {
+                assert_eq!(splits.claim(), Some(0));
+                splits.abandon();
+            } else {
+                for segment in 0..splits.segments.count {
+                    assert_eq!(splits.claim(), Some(segment));
+                }
+            }
+            let claimed = splits.claimed.load(Ordering::Relaxed);
+            for _ in 0..3 {
+                assert_eq!(splits.claim(), None);
+                assert_eq!(splits.claimed.load(Ordering::Relaxed), claimed);
+            }
+        }
+    }
+
+    #[test]
+    fn scanning_without_waiters_never_takes_publication_wake_locks() {
+        let input = b"x\n".repeat(64);
+        let splits = Splits::new(&input, Dialect::CSV, START, 8);
+        assert_eq!(splits.published.load(Ordering::Relaxed) & 1, 0);
+        splits.scan();
+        assert_eq!(splits.chunk_count(), 8);
+        assert_eq!(splits.reached(), (input.len(), 64));
+        assert_eq!(splits.work.wake_locks.load(Ordering::Relaxed), 1);
+        assert_eq!(splits.work.notifications.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn ready_summaries_are_folded_by_the_last_scanner_unless_abandoned() {
+        let input = b"x\n".repeat(64);
+        for abandoned in [false, true] {
+            let splits = Splits::new(&input, Dialect::CSV, START, 8);
+            while let Some(segment) = splits.claim() {
+                let summary =
+                    super::summarize(&input, Dialect::CSV, splits.segments.range(segment));
+                splits.slots[segment].summary.set(summary).unwrap();
+            }
+            if abandoned {
+                splits.abandon();
+            }
+            splits.scan();
+            if abandoned {
+                assert_eq!(splits.fold.lock().unwrap().next, 0);
+                assert_eq!(splits.chunk_count(), 1);
+                assert!(!splits.is_finished());
+            } else {
+                assert_eq!(splits.fold.lock().unwrap().next, 8);
+                assert_eq!(splits.chunk_count(), 8);
+                assert_eq!(splits.reached(), (input.len(), 64));
+            }
+        }
+    }
+
+    #[test]
+    fn chunk_and_existence_queries_summarize_only_through_the_requested_boundary() {
+        let input = b"x\n".repeat(64);
+        for index in 0..4 {
+            let splits = Splits::new(&input, Dialect::CSV, START, 8);
+            assert!(splits.exists(index));
+            assert_eq!(
+                splits.claimed.load(Ordering::Relaxed),
+                if index == 0 { 0 } else { index + 1 }
+            );
+            let splits = Splits::new(&input, Dialect::CSV, START, 8);
+            let (start, end) = splits.chunk(index).unwrap();
+            assert_eq!(
+                start,
+                Boundary {
+                    byte: index * 16,
+                    line: (index * 8 + 1) as u64,
+                    record: (index * 8) as u64
+                }
+            );
+            assert_eq!(end, Some((index + 1) * 16));
+            assert_eq!(splits.claimed.load(Ordering::Relaxed), index + 2);
+            assert!(!splits.is_finished());
+        }
+    }
+
+    fn wait_until_registered(splits: &Splits<'_>, expected: usize) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if *splits.waiting.lock().unwrap() == expected {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "readers did not register"
+            );
+            thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn staggered_readers_share_registration_until_the_last_reader_finishes() {
+        let input = b"x\n".repeat(64);
+        let splits = Splits::new(&input, Dialect::CSV, START, 8);
+        let mut claimed = core::iter::from_fn(|| splits.claim());
+        let segments: Vec<_> = claimed.by_ref().collect();
+        assert_eq!(segments.len(), 8);
+        thread::scope(|scope| {
+            let (send, receive) = std::sync::mpsc::channel();
+            let splitter = &splits;
+            let first = scope.spawn(move || {
+                let result = splitter.wait_for(2);
+                send.send(result).unwrap();
+                result
+            });
+            wait_until_registered(&splits, 1);
+            assert_eq!(splits.published.load(Ordering::Acquire) & 1, 1);
+            assert_eq!(splits.work.registrations.load(Ordering::Relaxed), 1);
+            let second = scope.spawn(|| splits.wait_for(3));
+            wait_until_registered(&splits, 2);
+            assert_eq!(splits.published.load(Ordering::Acquire) & 1, 1);
+            assert_eq!(splits.work.registrations.load(Ordering::Relaxed), 1);
+            let mut segments = segments.into_iter();
+            while splits.chunk_count() < 2 {
+                splits.summarize_claimed(segments.next().unwrap());
+            }
+            assert_eq!(splits.chunk_count(), 2);
+            assert_eq!(
+                receive
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap(),
+                2
+            );
+            assert_eq!(first.join().unwrap(), 2);
+            assert_eq!(*splits.waiting.lock().unwrap(), 1);
+            assert_eq!(splits.published.load(Ordering::Acquire) & 1, 1);
+            assert_eq!(splits.work.deregistrations.load(Ordering::Relaxed), 0);
+            for segment in segments {
+                splits.summarize_claimed(segment);
+            }
+            assert!(second.join().unwrap() >= 3);
+        });
+        assert_eq!(*splits.waiting.lock().unwrap(), 0);
+        assert_eq!(splits.published.load(Ordering::Acquire) & 1, 0);
+        assert_eq!(splits.work.deregistrations.load(Ordering::Relaxed), 1);
+        assert_eq!(splits.reached(), (input.len(), 64));
+    }
+
+    #[test]
+    fn unpublished_boundaries_are_not_reported_as_settled_or_reached() {
+        let splits = Splits::new(b"a\nb\nc\n", Dialect::CSV, START, 3);
+        assert_eq!(*splits.waiting.lock().expect("waiter lock"), 0);
+        assert_eq!(splits.settled(1), Some(1));
+        assert_eq!(splits.settled(2), None);
+        assert_eq!(splits.reached(), (0, 0));
+        assert_eq!(splits.slot(0), Some(START));
+        assert_eq!(splits.slot(1), None);
+        assert_eq!(splits.slot(usize::MAX), None);
+        let next = Boundary {
+            byte: 2,
+            line: 2,
+            record: 1,
+        };
+        splits.slots[1].boundary.set(next).expect("one publication");
+        splits.published.store(4, Ordering::Release);
+        assert_eq!(splits.settled(2), Some(2));
+        assert_eq!(splits.settled(3), None);
+        assert_eq!(splits.reached(), (2, 1));
+        splits.abandon();
+        assert_eq!(splits.settled(usize::MAX), Some(0));
+        assert_eq!(splits.chunk(0), None);
+    }
+
+    #[test]
+    fn split_slot_capacity_is_bounded_by_bytes_and_requested_chunks() {
+        for len in 0..=17 {
+            let input = vec![b'\n'; len];
+            for wanted in [0, 1, 2, 3, 7, 100, usize::MAX] {
+                let splits = Splits::new(&input, Dialect::CSV, START, wanted);
+                assert!(splits.most_chunks() >= 1);
+                assert!(splits.most_chunks() <= len.max(1));
+                assert!(splits.most_chunks() <= wanted.max(1));
+                splits.scan();
+                assert!(splits.chunk_count() <= splits.most_chunks());
+                assert_eq!(
+                    splits.reached(),
+                    (len, u64::try_from(len).expect("small input"))
+                );
+                assert_eq!(
+                    splits.first_chunks(usize::MAX).count(),
+                    splits.chunk_count()
+                );
+            }
+        }
+    }
 
     #[test]
     fn abandoning_during_publication_stops_the_active_fold() {

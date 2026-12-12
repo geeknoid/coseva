@@ -152,6 +152,24 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "multibyte")]
+    fn confirmation_checks_every_tail_byte_and_accepts_an_exact_fit() {
+        for separator in [b"ab".as_slice(), b"abc", b"abcd"] {
+            let tail = Tail::of(separator);
+            let expected = &separator[1..];
+            assert!(tail.confirms(expected));
+            for len in 0..expected.len() {
+                assert!(!tail.confirms(&expected[..len]));
+            }
+            for index in 0..expected.len() {
+                let mut mismatch = expected.to_vec();
+                mismatch[index] = b'x';
+                assert!(!tail.confirms(&mismatch));
+            }
+        }
+    }
+
+    #[test]
     #[cfg(feature = "index")]
     fn tail_methods_index() {
         let t = Tail::from_parts(2, [1, 2, 0]);

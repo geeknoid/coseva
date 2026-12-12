@@ -1,5 +1,9 @@
 use super::*;
 
+#[cfg(test)]
+#[path = "csv_index_reader_tests.rs"]
+mod survivor_tests;
+
 /// Lazily read record positions held in a persisted index.
 ///
 /// [`CsvIndex`] materializes the whole location table, which costs a few bytes
@@ -462,6 +466,16 @@ impl<R: Read + Seek, S: Read + Seek> BoundReader<'_, R, S> {
     /// Returns an error for an out-of-range record, an invalid stored position,
     /// or a failed read or seek.
     pub fn parser_at(&mut self, record: usize) -> Result<&mut IoReader<S>, Error> {
+        self.parser_at_as::<usize>(record)
+    }
+
+    fn parser_at_as<Offset: TryFrom<u64>>(
+        &mut self,
+        record: usize,
+    ) -> Result<&mut IoReader<S>, Error>
+    where
+        usize: From<Offset>,
+    {
         let number = widen(record);
         if number >= self.reader.count {
             return Err(record_out_of_range(record));
@@ -485,7 +499,12 @@ impl<R: Read + Seek, S: Read + Seek> BoundReader<'_, R, S> {
                 })?
         };
         check_first_entry(offset, line, self.reader.source_len)?;
-        let location = entry_location(offset, line, self.reader.source_len, record)?;
+        let location = super::format::entry_location_as::<Offset>(
+            offset,
+            line,
+            self.reader.source_len,
+            record,
+        )?;
         self.parser.seek_bound(location)?;
         Ok(&mut self.parser)
     }
@@ -496,6 +515,7 @@ impl<R: Read + Seek, S: Read + Seek> BoundReader<'_, R, S> {
         let header = reader.block_header(position)?;
         let first = block * BLOCK_RECORDS as u64;
         let records = (reader.count - first).min(BLOCK_RECORDS as u64);
+        // #[gamma::skip(try.propagate_to_unwrap, reason = "the range-checked block contains between one and BLOCK_RECORDS records, so records - 1 is at most 63 on every supported target")]
         let len = narrow::<usize>(records - 1, RECORD_COUNT_NOT_USIZE)? * header.widths.entry();
         if position
             .checked_add(widen(BLOCK_HEADER_BYTES + len))
@@ -503,6 +523,7 @@ impl<R: Read + Seek, S: Read + Seek> BoundReader<'_, R, S> {
         {
             return Err(mismatch());
         }
+        // #[gamma::skip(literal.int_increment, reason = "read_index_exact overwrites all len bytes; range-checked lookups never access the unused array suffix")]
         let mut entries = [0; (BLOCK_RECORDS - 1) * MAX_ENTRY_BYTES];
         read_index_exact(&mut reader.index, &mut entries[..len])?;
         Ok(CachedBlock {
@@ -598,6 +619,7 @@ impl<R: Read + Seek> CsvIndexReader<R> {
             return Ok((header.offset, header.line));
         }
         let width = header.widths.entry();
+        // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "Layout bounds blocks_len by 1025 bytes per block and reserves eight directory bytes per block plus fixed overhead; whether there are fewer than 128 blocks or at least 128, every accepted position has over 1009 bytes of u64 headroom")]
         let start = position
             .checked_add(widen(BLOCK_HEADER_BYTES + (ordinal - 1) * width))
             .ok_or_else(past_blocks)?;

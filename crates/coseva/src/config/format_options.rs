@@ -276,6 +276,7 @@ impl FormatOptions {
 
     #[inline]
     pub(crate) fn validate(self) -> Result<(), Error> {
+        // #[gamma::skip(cond.always_false, logical.or_remove_left, logical.or_remove_right, logical.or_to_and, reason = "both CSV variants also pass validate_slow; weakening this shortcut only repeats validation")]
         if self == Self::CSV || self == Self::CSV.read_bom(ReadBom::Preserve) {
             return Ok(());
         }
@@ -684,6 +685,32 @@ impl Default for FormatOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hashing_includes_each_behavioral_format_choice() {
+        fn hash(format: FormatOptions) -> u64 {
+            let mut state = std::hash::DefaultHasher::new();
+            format.hash(&mut state);
+            state.finish()
+        }
+        let base = FormatOptions::CSV;
+        let variants = [
+            base.trim(Whitespace::ALL),
+            base.blank_records(BlankRecords::Skip),
+            base.read_bom(ReadBom::Reject),
+            base.write_bom(WriteBom::Emit),
+            base.syntax(Syntax::Compatible(Recovery::NONE)),
+            base.nulls(Nulls::Mysql),
+            base.quoting(Quoting::Always),
+            FormatOptions {
+                skip_initial_space: true,
+                ..base
+            },
+        ];
+        for variant in variants {
+            assert_ne!(hash(base), hash(variant), "{variant:?}");
+        }
+    }
 
     #[test]
     fn mysql_escape_codes_cannot_also_name_structural_bytes() {

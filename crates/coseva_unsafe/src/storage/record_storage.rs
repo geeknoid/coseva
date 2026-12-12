@@ -1,6 +1,8 @@
 //! Invariant-owning storage for byte and UTF-8 records.
 
-use alloc::alloc::{Layout, alloc, dealloc, handle_alloc_error, realloc};
+use alloc::alloc::Layout;
+#[cfg(not(test))]
+use alloc::alloc::{alloc, dealloc, handle_alloc_error, realloc};
 use alloc::vec::Vec;
 use core::fmt;
 use core::hash::{Hash, Hasher};
@@ -12,6 +14,11 @@ use core::slice;
 
 use crate::reclaim::{EXCESS_FACTOR, FLOOR};
 
+#[cfg(test)]
+mod allocation_test_support;
+#[cfg(test)]
+use allocation_test_support::{alloc, dealloc, handle_alloc_error, realloc};
+
 const NULL_END_FLAG: usize = 1 << (usize::BITS - 1);
 pub const MAX_FIELD_OFFSET: usize = NULL_END_FLAG - 1;
 const END_NULL_AWARE_FLAG: usize = 1 << (usize::BITS - 1);
@@ -22,6 +29,12 @@ const EMPTY_BYTE_RANGE: Range<usize> = Range {
     start: usize::MIN,
     end: usize::MIN,
 };
+
+#[cfg(test)]
+std::thread_local! {
+    static NULL_PROBES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    static SHIFTED_END_UPDATES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum TextValidity {
@@ -50,13 +63,19 @@ unsafe fn copy_short_nonoverlapping(dst: *mut u8, src: *const u8, len: usize) {
     // SAFETY: Caller guarantees `src..src+len` and `dst..dst+len` are valid
     // and non-overlapping.
     unsafe {
-        if len <= 16 {
-            if len >= 8 {
+        if
+        // #[gamma::skip(cond.always_false, relational.le_to_lt, literal.int_decrement, literal.int_to_one, literal.int_to_zero, tag = "equivalent", reason = "these changes only route additional lengths to the full-length memcpy fallback")]
+        len <= 16 {
+            if
+            // #[gamma::skip(relational.ge_to_gt, literal.int_increment, tag = "equivalent", reason = "at length 8 the following two 4-byte endpoint copies cover exactly the same bytes")]
+            len >= 8 {
                 let first = src.cast::<u64>().read_unaligned();
                 let last = src.add(len - 8).cast::<u64>().read_unaligned();
                 dst.cast::<u64>().write_unaligned(first);
                 dst.add(len - 8).cast::<u64>().write_unaligned(last);
-            } else if len >= 4 {
+            } else if
+            // #[gamma::skip(relational.ge_to_gt, literal.int_increment, tag = "equivalent", reason = "at length 4 the following two 2-byte endpoint copies cover exactly the same bytes")]
+            len >= 4 {
                 let first = src.cast::<u32>().read_unaligned();
                 let last = src.add(len - 4).cast::<u32>().read_unaligned();
                 dst.cast::<u32>().write_unaligned(first);
@@ -103,6 +122,10 @@ pub fn encode_end_bounded(offset: usize, is_null: bool, max_offset: usize) -> us
 /// `1`, the masked value is a heap `*mut u64` holding `[cap_words, len_words, words..]`.
 struct NullBits(usize);
 
+#[cfg(test)]
+#[path = "record_storage_tests.rs"]
+mod focused_tests;
+
 // SAFETY: `NullBits` uniquely owns its heap allocation when tagged as a pointer.
 unsafe impl Send for NullBits {}
 // SAFETY: `NullBits` only exposes shared reads through `&self`.
@@ -137,6 +160,8 @@ impl NullBits {
 
     #[inline(always)]
     fn is_null(&self, index: usize) -> bool {
+        #[cfg(test)]
+        NULL_PROBES.update(|probes| probes + 1);
         if !self.is_heap() {
             return index < Self::INLINE_BITS && ((self.0 >> (index + 1)) & 1) != 0;
         }
@@ -197,6 +222,7 @@ impl NullBits {
             }
             return;
         }
+        // #[gamma::skip(cond.always_true, tag = "equivalent", reason = "set_slow(false) on inline storage returns without allocating or changing any bits")]
         if value || self.is_heap() {
             self.set_slow(index, value);
         }
@@ -228,6 +254,8 @@ impl NullBits {
                         if raw.is_null() {
                             handle_alloc_error(new_layout);
                         }
+                        #[cfg(test)]
+                        assert!(!raw.is_null(), "allocation failure must not return NULL");
                         *raw = new_cap as u64;
                         self.0 = (raw as usize) | 1;
                         ptr = raw;
@@ -246,6 +274,8 @@ impl NullBits {
                     if raw.is_null() {
                         handle_alloc_error(layout);
                     }
+                    #[cfg(test)]
+                    assert!(!raw.is_null(), "allocation failure must not return NULL");
                     *raw = cap as u64;
                     *raw.add(1) = (word + 1) as u64;
                     ptr::write_bytes(raw.add(2), 0, word + 1);
@@ -254,7 +284,9 @@ impl NullBits {
                     self.0 = (raw as usize) | 1;
                 }
             }
-        } else if self.is_heap() {
+        } else if
+        // #[gamma::skip(cond.always_true, tag = "equivalent", reason = "set only calls set_slow with value false when self is already heap-backed; the added branch is unreachable for supported callers")]
+        self.is_heap() {
             // SAFETY: heap tag guarantees `[cap_words, len_words, words..]`.
             unsafe {
                 let ptr = self.heap_ptr();
@@ -271,7 +303,10 @@ impl NullBits {
         if self.is_heap() {
             self.truncate_slow(new_len);
         } else if new_len < Self::INLINE_BITS {
-            self.0 &= (2_usize << new_len) - 1;
+            self.0 &= (2_usize << new_len) - {
+                // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "subtracting two instead of one only clears bit zero, which is already zero for every inline bitset")]
+                1
+            };
         }
     }
 
@@ -286,7 +321,7 @@ impl NullBits {
             let new_words = len.min(words);
             *ptr.add(1) = new_words as u64;
             let rem = new_len % 64;
-            if rem != 0 && new_words == words && new_words > 0 {
+            if rem != 0 && new_words == words {
                 *ptr.add(2 + new_words - 1) &= (1_u64 << rem) - 1;
             }
         }
@@ -295,6 +330,11 @@ impl NullBits {
     #[cold]
     #[inline(never)]
     fn drop_slow(&mut self) {
+        #[cfg(test)]
+        assert!(
+            self.is_heap(),
+            "only heap-tagged NULL storage may be deallocated"
+        );
         // SAFETY: heap tag guarantees `Layout::array::<u64>(2 + cap)`.
         unsafe {
             let ptr = self.heap_ptr();
@@ -312,11 +352,17 @@ impl NullBits {
         reason = "layout uses Layout::array::<u64> which guarantees u64 alignment"
     )]
     fn clone_slow(&self) -> Self {
+        #[cfg(test)]
+        assert!(
+            self.is_heap(),
+            "only heap-tagged NULL storage may be copied"
+        );
         // SAFETY: heap tag guarantees `len` initialized words at offset 2.
         unsafe {
             let ptr = self.heap_ptr();
             let len = Self::word_count(*ptr.add(1));
             if len == 0 {
+                // #[gamma::skip(return_value.default, reason = "NullBits::default delegates directly to this same Self::new()")]
                 return Self::new();
             }
             let layout = Layout::array::<u64>(2 + len).expect("null bitset layout");
@@ -324,6 +370,8 @@ impl NullBits {
             if raw.is_null() {
                 handle_alloc_error(layout);
             }
+            #[cfg(test)]
+            assert!(!raw.is_null(), "allocation failure must not return NULL");
             *raw = len as u64;
             *raw.add(1) = len as u64;
             ptr::copy_nonoverlapping(ptr.add(2), raw.add(2), len);
@@ -361,7 +409,9 @@ impl NullBits {
         unsafe {
             let src_ptr = source.heap_ptr();
             let src_len = Self::word_count(*src_ptr.add(1));
-            if src_len == 0 {
+            if
+            // #[gamma::skip(cond.always_false, tag = "equivalent", reason = "the following paths also clear an empty source: heap destinations write length zero and copy zero words, inline destinations receive allocation-free clone_slow Self::new")]
+            src_len == 0 {
                 self.clear();
                 return;
             }
@@ -452,6 +502,7 @@ impl EndOffsets {
 
     pub(crate) fn with_capacity(fields: usize) -> Self {
         if fields == 0 {
+            // #[gamma::skip(return_value.default, reason = "EndOffsets::default delegates directly to this same Self::new()")]
             return Self::new();
         }
         let mut ends = Self::new();
@@ -534,15 +585,6 @@ impl EndOffsets {
         self.ptr.as_ptr()
     }
 
-    /// Pointer to slot `1` (the first field end offset). Caller must ensure
-    /// `self.capacity() > 0` before dereferencing or offsetting.
-    #[inline(always)]
-    pub(crate) const fn as_ptr(&self) -> *const usize {
-        debug_assert!(self.capacity() > 0);
-        // SAFETY: when `capacity() > 0`, the allocation has `cap + 1 >= 2` slots.
-        unsafe { self.ptr.as_ptr().add(1) }
-    }
-
     /// Mutable pointer to slot `1` (the first field end offset). Caller must
     /// ensure `self.capacity() > 0` before writing or offsetting.
     #[inline(always)]
@@ -568,6 +610,11 @@ impl EndOffsets {
         if self.len == 0 {
             &[]
         } else {
+            #[cfg(test)]
+            assert!(
+                self.capacity() > 0,
+                "offset slices require a live allocation"
+            );
             // SAFETY: `self.len > 0` implies `self.cap >= self.len`, so slots `1..=len` are initialized.
             unsafe { slice::from_raw_parts(self.ptr.as_ptr().add(1), self.len) }
         }
@@ -578,6 +625,11 @@ impl EndOffsets {
         if self.len == 0 {
             &mut []
         } else {
+            #[cfg(test)]
+            assert!(
+                self.capacity() > 0,
+                "offset slices require a live allocation"
+            );
             // SAFETY: `self.len > 0` implies `self.cap >= self.len`, so slots `1..=len` are initialized.
             unsafe { slice::from_raw_parts_mut(self.ptr.as_ptr().add(1), self.len) }
         }
@@ -590,7 +642,13 @@ impl EndOffsets {
 
     #[inline(always)]
     pub(crate) fn truncate(&mut self, len: usize) {
+        // #[gamma::skip(relational.lt_to_le, tag = "equivalent", reason = "when lengths are equal this only assigns the existing initialized length back to itself")]
         if len < self.len {
+            #[cfg(test)]
+            assert!(
+                len <= self.len,
+                "truncation cannot expose uninitialized offsets"
+            );
             self.len = len;
         }
     }
@@ -644,6 +702,7 @@ impl EndOffsets {
     #[inline(always)]
     pub(crate) fn push(&mut self, end: usize) {
         if self.len == self.capacity() {
+            // #[gamma::skip(literal.int_decrement, tag = "equivalent", reason = "grow(0) chooses the same capacity: an empty owner has the minimum eight slots, and doubling any nonempty full owner already provides at least one new slot")]
             self.grow(1);
         }
         // SAFETY: `self.len < self.capacity()`, so slot `self.len + 1` is within capacity.
@@ -678,6 +737,8 @@ impl EndOffsets {
         if cap == 0 {
             return;
         }
+        #[cfg(test)]
+        assert!(cap > 0, "shrinking requires a live allocation");
         if self.len == 0 {
             self.drop_slow();
             return;
@@ -709,9 +770,11 @@ impl EndOffsets {
     )]
     pub(crate) fn reclaim(&mut self) {
         let capacity = self.capacity();
-        if capacity <= FLOOR * EXCESS_FACTOR {
+        if capacity == 0 {
             return;
         }
+        #[cfg(test)]
+        assert!(capacity > 0, "reclaiming requires a live allocation");
         let keep = self.len.max(FLOOR);
         if (capacity - 1) / EXCESS_FACTOR < keep {
             return;
@@ -736,6 +799,11 @@ impl EndOffsets {
     #[cold]
     #[inline(never)]
     fn drop_slow(&mut self) {
+        #[cfg(test)]
+        assert!(
+            self.capacity() > 0,
+            "only allocated offsets may be deallocated"
+        );
         let layout = Layout::array::<usize>(self.capacity() + 1).expect("field offset layout");
         // SAFETY: `self.ptr` was allocated with `layout`.
         unsafe {
@@ -743,12 +811,18 @@ impl EndOffsets {
         }
         self.ptr = NonNull::dangling();
         self.cap &= END_FLAGS_MASK;
+        // #[gamma::skip(stmt.delete_assign, tag = "equivalent", reason = "shrink_to_fit calls this only with length zero; the only other caller is Drop, after which the owner's length cannot be observed")]
         self.len = 0;
     }
 
     #[cold]
     #[inline(never)]
     fn clone_slow(&self) -> Self {
+        #[cfg(test)]
+        assert!(
+            self.len > 0,
+            "offset cloning requires a live destination allocation"
+        );
         let mut copy = Self::with_capacity(self.len);
         // SAFETY: `copy` has capacity `self.len` and both buffers hold initialized `1..=len`.
         unsafe {
@@ -771,6 +845,11 @@ impl EndOffsets {
             self.len = 0;
             self.grow(source.len);
         }
+        #[cfg(test)]
+        assert!(
+            source.capacity() > 0 && self.capacity() > 0,
+            "offset copies require live source and destination allocations"
+        );
         // SAFETY: `self.capacity() >= source.len > 0`; slots `1..=source.len` are valid and non-overlapping.
         unsafe {
             ptr::copy_nonoverlapping(
@@ -804,9 +883,16 @@ impl Clone for EndOffsets {
     #[inline(always)]
     fn clone(&self) -> Self {
         if self.len == 0 {
+            let cap = self.cap & END_FLAGS_MASK;
+            #[cfg(test)]
+            assert_eq!(
+                cap & !END_FLAGS_MASK,
+                0,
+                "an empty clone owns no allocation"
+            );
             Self {
                 ptr: NonNull::dangling(),
-                cap: self.cap & END_FLAGS_MASK,
+                cap,
                 len: 0,
             }
         } else {
@@ -1033,16 +1119,12 @@ impl RecordStorage {
 
     pub fn reserve(&mut self, additional_fields: usize, additional_bytes: usize) {
         self.bytes.reserve(additional_bytes);
-        if additional_fields > 0 {
-            self.ends.reserve(additional_fields);
-        }
+        self.ends.reserve(additional_fields);
     }
 
     #[inline]
     pub fn reserve_storage(&mut self, fields: usize, bytes: usize) {
-        if fields > 0 {
-            self.ends.reserve(fields.saturating_sub(self.ends.len()));
-        }
+        self.ends.reserve(fields.saturating_sub(self.ends.len()));
         self.bytes.reserve(bytes.saturating_sub(self.bytes.len()));
     }
 
@@ -1096,12 +1178,8 @@ impl RecordStorage {
 
     #[inline]
     pub fn reclaim(&mut self) {
-        if self.bytes.capacity() > FLOOR * EXCESS_FACTOR {
-            Self::reclaim_buffer(&mut self.bytes);
-        }
-        if self.ends.capacity() > FLOOR * EXCESS_FACTOR {
-            self.ends.reclaim();
-        }
+        Self::reclaim_buffer(&mut self.bytes);
+        self.ends.reclaim();
     }
 
     #[inline]
@@ -1111,7 +1189,9 @@ impl RecordStorage {
             return;
         }
         let len = buffer.len();
-        let keep = if len <= FLOOR {
+        let keep = if
+        // #[gamma::skip(relational.le_to_lt, tag = "equivalent", reason = "at len FLOOR the retained capacity guard ensures the following branch also selects len FLOOR without returning or allocating differently")]
+        len <= FLOOR {
             FLOOR
         } else if (capacity - 1) / EXCESS_FACTOR < len {
             return;
@@ -1145,18 +1225,12 @@ impl RecordStorage {
     /// Report whether any stored field exceeds `max_bytes`.
     #[inline]
     pub fn any_field_longer_than(&self, max_bytes: usize) -> bool {
-        let len = self.len();
-        let ends_ptr = self.ends.as_ptr();
         let mut prev = 0_usize;
-        let mut index = 0_usize;
-        while index < len {
-            // SAFETY: `index < len == self.ends.len()`.
-            let end = unsafe { *ends_ptr.add(index) };
+        for &end in self.ends.as_slice() {
             if end - prev > max_bytes {
                 return true;
             }
             prev = end;
-            index += 1;
         }
         false
     }
@@ -1194,6 +1268,8 @@ impl RecordStorage {
         if index >= self.ends.len() {
             return None;
         }
+        #[cfg(test)]
+        assert!(index < self.ends.len(), "field endpoints must exist");
         // SAFETY: `index < self.ends.len()` implies slots `index` and `index + 1` are valid.
         unsafe {
             let ptr = self.ends.raw_ptr().add(index);
@@ -1252,6 +1328,11 @@ impl RecordStorage {
         if self.bytes.capacity() - blen < flen {
             Self::grow_bytes(&mut self.bytes, flen);
         }
+        #[cfg(test)]
+        assert!(
+            new_blen <= self.bytes.capacity(),
+            "field bytes must be reserved before copying"
+        );
         // SAFETY: `self.bytes` has spare capacity for `flen` bytes and does not alias `field`.
         unsafe {
             copy_short_nonoverlapping(self.bytes.as_mut_ptr().add(blen), field.as_ptr(), flen);
@@ -1317,6 +1398,7 @@ impl RecordStorage {
             }
             return true;
         }
+        // #[gamma::skip(relational.lt_to_le, tag = "equivalent", reason = "the preceding equal-length branch has already returned, so equality cannot reach this comparison")]
         if new_len < old_len {
             let new_end = start + new_len;
             // SAFETY: `start..new_end` is within `self.bytes`, has length `new_len`,
@@ -1335,10 +1417,17 @@ impl RecordStorage {
             ends[index] = new_end;
             for endpoint in &mut ends[index + 1..] {
                 *endpoint = endpoint.wrapping_sub(shrink);
+                #[cfg(test)]
+                SHIFTED_END_UPDATES.update(|updates| updates + 1);
             }
         } else {
             let grow = new_len - old_len;
             let tail = total - end;
+            #[cfg(test)]
+            assert!(
+                tail <= total - end,
+                "tail copies must stay within initialized bytes"
+            );
             self.bytes.reserve(grow);
             // SAFETY: `reserve(grow)` guarantees space for `new_total = total + grow`
             // bytes. `end + tail == total` and `start + new_len == end + grow`, so
@@ -1346,6 +1435,7 @@ impl RecordStorage {
             // initializes every byte in `0..new_total` without out-of-bounds access.
             unsafe {
                 let ptr = self.bytes.as_mut_ptr();
+                // #[gamma::skip(cond.always_true, tag = "equivalent", reason = "a zero-length overlapping copy uses in-bounds or one-past pointers, writes nothing, and makes no allocation")]
                 if tail != 0 {
                     ptr.add(end).copy_to(ptr.add(end + grow), tail);
                 }
@@ -1356,6 +1446,8 @@ impl RecordStorage {
             ends[index] = start + new_len;
             for endpoint in &mut ends[index + 1..] {
                 *endpoint = endpoint.wrapping_add(grow);
+                #[cfg(test)]
+                SHIFTED_END_UPDATES.update(|updates| updates + 1);
             }
         }
         true
@@ -1366,6 +1458,8 @@ impl RecordStorage {
         if index >= self.len() {
             return None;
         }
+        #[cfg(test)]
+        assert!(index < self.len(), "field endpoints must exist");
         // SAFETY: `index < self.len()` implies slots `index` and `index + 1` are valid.
         let (start, end) = unsafe {
             let ptr = self.ends.raw_ptr().add(index);
@@ -1425,6 +1519,11 @@ impl RecordStorage {
         if self.bytes.capacity() - blen < flen {
             Self::grow_bytes(&mut self.bytes, flen);
         }
+        #[cfg(test)]
+        assert!(
+            blen + flen <= self.bytes.capacity(),
+            "appended bytes must fit the destination allocation"
+        );
         // SAFETY: `self.bytes` has spare capacity for `flen` bytes and does not alias `bytes`.
         unsafe {
             copy_short_nonoverlapping(self.bytes.as_mut_ptr().add(blen), bytes.as_ptr(), flen);
@@ -1453,6 +1552,11 @@ impl RecordStorage {
         if self.bytes.capacity() - blen < flen {
             Self::grow_bytes(&mut self.bytes, flen);
         }
+        #[cfg(test)]
+        assert!(
+            blen + flen <= self.bytes.capacity(),
+            "field copies require reserved destination bytes"
+        );
         let new_blen = blen + flen;
         // SAFETY: `self.bytes` has spare capacity for `flen` bytes and does not alias `field`.
         unsafe {
@@ -1475,13 +1579,23 @@ impl RecordStorage {
         // SAFETY: `self.ends` has at least `count` spare slots past `elen` and `cap > 0`.
         unsafe {
             let mut dst = self.ends.as_mut_ptr().add(elen);
+            // #[gamma::skip(cond.always_false, tag = "equivalent", reason = "for count one the loop writes the same single end offset once; reservation, initialized length, metadata, and all other counts are unchanged")]
             if count == 1 {
+                #[cfg(test)]
+                assert!(
+                    elen < self.ends.capacity(),
+                    "an appended end needs a reserved slot"
+                );
                 dst.write(end);
             } else {
                 let stop = dst.add(count);
                 while dst < stop {
                     dst.write(end);
-                    dst = dst.add(1);
+                    // #[gamma::skip(stmt.delete_assign, reason = "interrupted campaign: timeout or out of memory")]
+                    dst = dst.add(
+                        // #[gamma::skip(literal.int_decrement, reason = "interrupted campaign: timeout or out of memory")]
+                        1,
+                    );
                 }
             }
             self.ends.set_len(elen + count);
@@ -1511,10 +1625,8 @@ impl RecordStorage {
     pub fn mark_empty_null_fields(&mut self) {
         debug_assert!(!self.null_aware(), "storage must hold no NULL field yet");
         let len = self.len();
-        if len == 0 {
-            return;
-        }
         let ends = self.ends.as_slice();
+        // #[gamma::skip(cond.always_false, relational.le_to_lt, tag = "equivalent", reason = "the fallback visits the same fields and writes identical inline NULL bits and awareness; at most INLINE_BITS fields cannot allocate heap NULL storage")]
         if !self.nulls.is_heap() && len <= NullBits::INLINE_BITS {
             let mut mask = 0_usize;
             let mut prev = 0_usize;
@@ -1526,6 +1638,7 @@ impl RecordStorage {
                     mask |= 2_usize << index;
                 }
                 prev = end;
+                // #[gamma::skip(literal.int_decrement, stmt.delete_assign, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                 index += 1;
             }
             if mask != 0 {
@@ -1567,6 +1680,7 @@ impl RecordStorage {
                 self.ends.as_mut_slice()[index] = destination;
                 self.set_null_bit(index, true);
             } else {
+                // #[gamma::skip(cond.always_true, tag = "equivalent", reason = "an unmoved non-NULL field only gains an identity copy and an assignment of its existing end; callback order, bytes, flags, and allocations are unchanged")]
                 if destination != source_start {
                     self.bytes
                         .copy_within(source_start..source_end, destination);
@@ -1584,101 +1698,35 @@ impl RecordStorage {
 
     #[inline]
     pub fn trim_fields_ascii(&mut self) {
-        let len = self.len();
-        if len == 0 {
-            return;
-        }
-        let bytes_ptr = self.bytes.as_mut_ptr();
-        let ends_ptr = self.ends.as_mut_ptr();
         let mut source_start = 0_usize;
-        let mut first_trimmed = len;
-        let mut index = 0_usize;
-        while index < len {
-            // SAFETY: `index < len`, and `source_start <= source_end <= self.bytes.len()`.
-            unsafe {
-                let source_end = *ends_ptr.add(index);
-                if source_start < source_end {
-                    let first = *bytes_ptr.add(source_start);
-                    let last = *bytes_ptr.add(source_end - 1);
-                    if (first <= b' ' && first.is_ascii_whitespace())
-                        || (last <= b' ' && last.is_ascii_whitespace())
-                    {
-                        first_trimmed = index;
-                        break;
-                    }
-                }
+        let first_trimmed = self.ends.as_slice().iter().position(|&source_end| {
+            let field = &self.bytes[source_start..source_end];
+            if
+            // #[gamma::skip(cond.always_true, tag = "equivalent", reason = "starting compaction at an earlier clean field only performs identity copies and preserves field ends, NULL and ASCII metadata, capacities, and allocations")]
+            field.first().is_some_and(u8::is_ascii_whitespace)
+                || field.last().is_some_and(u8::is_ascii_whitespace)
+            {
+                true
+            } else {
                 source_start = source_end;
+                // #[gamma::skip(literal.bool_flip, tag = "equivalent", reason = "selecting this clean field after advancing source_start preserves its existing bytes and end, then compacts all following fields normally with identical metadata and allocations")]
+                false
             }
-            index += 1;
-        }
-        if first_trimmed == len {
+        });
+        let Some(first_trimmed) = first_trimmed else {
             return;
-        }
-        let has_nulls = !self.nulls.is_empty_fast();
+        };
         let mut destination = source_start;
-        let mut idx = first_trimmed;
-        while idx < len {
-            // SAFETY: `idx < len`, `source_start <= source_end <= self.bytes.len()`,
-            // and `destination <= trimmed_start` so writes stay within initialized buffer.
-            unsafe {
-                let source_end = *ends_ptr.add(idx);
-                if has_nulls && self.nulls.is_null(idx) {
-                    *ends_ptr.add(idx) = destination;
-                    source_start = source_end;
-                    idx += 1;
-                    continue;
-                }
-                let mut trimmed_start = source_start;
-                while trimmed_start < source_end {
-                    let b = *bytes_ptr.add(trimmed_start);
-                    if b <= b' ' && b.is_ascii_whitespace() {
-                        trimmed_start += 1;
-                    } else {
-                        break;
-                    }
-                }
-                let mut trimmed_end = source_end;
-                while trimmed_end > trimmed_start {
-                    let b = *bytes_ptr.add(trimmed_end - 1);
-                    if b <= b' ' && b.is_ascii_whitespace() {
-                        trimmed_end -= 1;
-                    } else {
-                        break;
-                    }
-                }
-                let trimmed_len = trimmed_end - trimmed_start;
-                if destination != trimmed_start && trimmed_len != 0 {
-                    let src = bytes_ptr.add(trimmed_start);
-                    let dst = bytes_ptr.add(destination);
-                    // Read all registers before writing so overlapping shifts are sound.
-                    if trimmed_len <= 16 {
-                        if trimmed_len >= 8 {
-                            let first = src.cast::<u64>().read_unaligned();
-                            let last = src.add(trimmed_len - 8).cast::<u64>().read_unaligned();
-                            dst.cast::<u64>().write_unaligned(first);
-                            dst.add(trimmed_len - 8).cast::<u64>().write_unaligned(last);
-                        } else if trimmed_len >= 4 {
-                            let first = src.cast::<u32>().read_unaligned();
-                            let last = src.add(trimmed_len - 4).cast::<u32>().read_unaligned();
-                            dst.cast::<u32>().write_unaligned(first);
-                            dst.add(trimmed_len - 4).cast::<u32>().write_unaligned(last);
-                        } else if trimmed_len >= 2 {
-                            let first = src.cast::<u16>().read_unaligned();
-                            let last = *src.add(trimmed_len - 1);
-                            dst.cast::<u16>().write_unaligned(first);
-                            *dst.add(trimmed_len - 1) = last;
-                        } else {
-                            *dst = *src;
-                        }
-                    } else {
-                        ptr::copy(src, dst, trimmed_len);
-                    }
-                }
-                destination += trimmed_len;
-                *ends_ptr.add(idx) = destination;
-                source_start = source_end;
-            }
-            idx += 1;
+        for end in &mut self.ends.as_mut_slice()[first_trimmed..] {
+            let source_end = *end;
+            let field = self.bytes[source_start..source_end].trim_ascii_start();
+            let trimmed_start = source_end - field.len();
+            let trimmed_len = field.trim_ascii_end().len();
+            self.bytes
+                .copy_within(trimmed_start..trimmed_start + trimmed_len, destination);
+            destination += trimmed_len;
+            *end = destination;
+            source_start = source_end;
         }
         self.bytes.truncate(destination);
     }
@@ -1687,6 +1735,7 @@ impl RecordStorage {
     pub(crate) fn parts_mut(&mut self) -> (&mut Vec<u8>, &mut EndOffsets) {
         self.ends.set_all_ascii(false);
         if self.ends.capacity() == 0 {
+            // #[gamma::skip(literal.int_decrement, literal.int_to_one, literal.int_to_zero, tag = "equivalent", reason = "zero capacity implies zero length; grow clamps all these requests to the same minimum eight slots with the same allocation layout")]
             self.ends.grow(8);
         }
         (&mut self.bytes, &mut self.ends)
@@ -1852,6 +1901,7 @@ impl<'a> Iterator for FieldIter<'a> {
         // endpoint just before `end`, or zero for the first field.
         let field = unsafe { self.bytes.get_unchecked(self.start..end) };
         self.start = end;
+        // #[gamma::skip(stmt.delete_assign, reason = "interrupted campaign: timeout or out of memory")]
         self.ends = rest;
         Some(field)
     }

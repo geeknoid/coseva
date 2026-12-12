@@ -48,6 +48,7 @@ pub(super) fn expand_decode(input: &DeriveInput, root: &Path) -> Result<TokenStr
                 GenericParam::Lifetime(_) => {}
                 GenericParam::Type(tp) => {
                     let mut tp = tp.clone();
+                    // #[gamma::skip(stmt.delete_assign, reason = "syn emits the equals token only when default is Some; default is cleared immediately below")]
                     tp.eq_token = None;
                     tp.default = None;
                     subst_lts_in_type_param(&mut tp, &struct_lts, &row_lt);
@@ -55,6 +56,7 @@ pub(super) fn expand_decode(input: &DeriveInput, root: &Path) -> Result<TokenStr
                 }
                 GenericParam::Const(cp) => {
                     let mut cp = cp.clone();
+                    // #[gamma::skip(stmt.delete_assign, reason = "syn emits the equals token only when default is Some; default is cleared immediately below")]
                     cp.eq_token = None;
                     cp.default = None;
                     params.push(quote! { #cp });
@@ -216,6 +218,7 @@ pub(super) fn expand_decode(input: &DeriveInput, root: &Path) -> Result<TokenStr
 
     let arity = csv_index;
 
+    // #[gamma::skip(cond.always_false, reason = "an empty generic argument list names the same Rust type as no argument list")]
     let ty_generic_tokens = if ty_args.is_empty() {
         quote! {}
     } else {

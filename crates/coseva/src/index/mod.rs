@@ -52,6 +52,8 @@ mod index_options;
 mod index_scan;
 mod positions;
 mod replacement;
+#[cfg(test)]
+mod test_support;
 
 use block::*;
 use entry_writer::*;
@@ -66,6 +68,8 @@ pub use csv_index::BoundSource;
 pub use csv_index::CsvIndex;
 #[cfg(feature = "benchmarking")]
 pub(crate) use csv_index::benchmark_hash;
+#[cfg(all(test, feature = "parallel", feature = "benchmarking"))]
+pub(crate) use csv_index::benchmark_work_for_testing;
 #[cfg(all(feature = "parallel", feature = "benchmarking"))]
 pub(crate) use csv_index::{
     BenchmarkStitch, benchmark_build, benchmark_stitch, benchmark_stitch_input,

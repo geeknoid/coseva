@@ -2,6 +2,22 @@ use core::ops::Range;
 
 use super::*;
 
+#[cfg(test)]
+#[path = "positions_tests.rs"]
+mod survivor_tests;
+
+#[cfg(test)]
+std::thread_local! {
+    static LAST_BUILDER_RESERVATION: core::cell::Cell<Option<(usize, usize)>> = const {
+        core::cell::Cell::new(None)
+    };
+}
+
+#[cfg(test)]
+pub(super) fn take_builder_reservation() -> Option<(usize, usize)> {
+    LAST_BUILDER_RESERVATION.take()
+}
+
 /// Record positions, stored in blocks of [`BLOCK_RECORDS`] records.
 ///
 /// Each block keeps its first record's offset and line whole, and every later
@@ -31,9 +47,11 @@ impl Positions {
 
     /// Byte offset and physical line of one record.
     pub(super) fn get(&self, record: usize) -> Option<(u64, u64)> {
+        // #[gamma::skip(cond.always_false, relational.ge_to_gt, reason = "only the final block can be partial; an out-of-range record also misses either its block or its encoded entry below")]
         if record >= self.len {
             return None;
         }
+        // #[gamma::skip(try.propagate_to_unwrap, reason = "the range guard and ceil(len / BLOCK_RECORDS) stored-block invariant guarantee this block exists")]
         let block = self.blocks.get(record / BLOCK_RECORDS)?;
         let ordinal = record % BLOCK_RECORDS;
         if ordinal == 0 {
@@ -41,6 +59,7 @@ impl Positions {
         }
         let width = block.header.widths.entry();
         let start = block.start + (ordinal - 1) * width;
+        // #[gamma::skip(try.propagate_to_unwrap, reason = "in-range records have complete entries at their block's fixed validated stride")]
         let encoded = self.entries.get(start..start + width)?;
         Some(block.header.entry(ordinal, encoded))
     }
@@ -110,14 +129,20 @@ impl PositionsBuilder {
     /// A builder whose tables hold `records` records whose entries take
     /// `entry_bytes` in all before they grow.
     pub(super) fn with_capacity(records: usize, entry_bytes: usize) -> Self {
-        Self {
+        let builder = Self {
             positions: Positions {
                 len: 0,
                 blocks: Vec::with_capacity(records.div_ceil(BLOCK_RECORDS)),
                 entries: Vec::with_capacity(entry_bytes),
             },
             pending: PendingBlock::new(),
-        }
+        };
+        #[cfg(test)]
+        LAST_BUILDER_RESERVATION.set(Some((
+            builder.positions.blocks.capacity(),
+            builder.positions.entries.capacity(),
+        )));
+        builder
     }
 
     #[cfg(feature = "parallel")]
@@ -134,8 +159,10 @@ impl PositionsBuilder {
     #[cfg(feature = "parallel")]
     #[inline]
     pub(super) fn extend_edges(&mut self, mut edges: &[(u64, u64)]) {
+        // #[gamma::skip(cond.negate, unary.remove_not, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
         while !edges.is_empty() {
             let taken = self.pending.extend_slice(edges);
+            // #[gamma::skip(stmt.delete_assign, tag = "outofmem", reason = "written by cargo gamma suppress 2026-12-11")]
             edges = &edges[taken..];
             if self.pending.len() == BLOCK_RECORDS {
                 self.flush();
@@ -184,6 +211,7 @@ impl PositionsBuilder {
         canonical: Widths,
     ) {
         debug_assert_eq!(self.pending.len(), 0);
+        // #[gamma::skip(cond.always_true, reason = "repacking an already canonical validated block produces the same header and entries, only doing extra work")]
         if header.widths != canonical {
             self.append_repacked(header, entries);
             return;
@@ -252,6 +280,7 @@ impl PositionsBuilder {
                     self.push(offset, line);
                 }
             }
+            // #[gamma::skip(return_value.default, reason = "the default bool is exactly the existing false return")]
             return false;
         }
         let stored = other.blocks.get(blocks.clone()).unwrap_or_default();

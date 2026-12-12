@@ -76,7 +76,9 @@ where
     I: IntoIterator<Item = T>,
 {
     let write_headers = options.writes_headers();
+    // #[gamma::skip(cond.always_false, reason = "Dynamic encodes the exact CSV format identically; this branch only selects static specialization")]
     if format == FormatOptions::CSV {
+        // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "The branch proves the built-in CSV format valid and the initial buffer is empty, so core construction cannot return a configuration or existing-record error")]
         let core = RecordCore::<Csv>::build(Vec::new(), format, options)?;
         encode_into_vec(core, values, write_headers)
     } else {
@@ -168,7 +170,9 @@ where
 {
     let write_headers = options.writes_headers();
     let memory = GlobalPool::new();
+    // #[gamma::skip(cond.always_false, reason = "Dynamic encodes the exact CSV format identically; this branch only selects static specialization")]
     if format == FormatOptions::CSV {
+        // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "The static CSV constructor validates only its already-valid format; it performs no sink I/O and EmitOptions carries valid typed settings")]
         let mut writer = IoWriter::<_, Csv>::new(output, options, &memory)?;
         drive(&mut writer, values, write_headers)
     } else {
@@ -226,6 +230,7 @@ where
 {
     let write_headers = options.writes_headers();
     let memory = GlobalPool::new();
+    // #[gamma::skip(cond.always_false, reason = "Dynamic encodes the exact CSV format identically; this branch only selects static specialization")]
     if format == FormatOptions::CSV {
         let mut writer = IoWriter::<File, Csv>::new_path(path, options, &memory)?;
         drive(&mut writer, values, write_headers)
@@ -616,6 +621,7 @@ where
     let memory = GlobalPool::new();
     // A header belongs only at the start of a document, so resuming one that
     // already has records must not emit a second.
+    // #[gamma::skip(cond.always_false, reason = "Dynamic encodes the exact CSV format identically; this branch only selects static specialization")]
     if format == FormatOptions::CSV {
         let (mut writer, resuming) =
             IoWriter::<W, Csv>::append_resuming(output, format, options, &memory)?;
@@ -791,10 +797,13 @@ where
     // The preamble is written per part, so the core encoder must not splice a
     // byte-order mark of its own; it would land only in the first part.
     let core_format = format.write_bom(WriteBom::Omit);
+    // #[gamma::skip(cond.always_false, reason = "Dynamic encodes the exact CSV format identically; this branch only selects static specialization")]
     if core_format == FormatOptions::CSV {
+        // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "format was validated above and changing only write_bom to Omit preserves validity; the empty buffer needs no existing-record validation")]
         let core = RecordCore::<Csv>::build(Vec::new(), core_format, options)?;
         write_segments(core, values, max_bytes, open, format.emits_bom(), options)
     } else {
+        // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "format was validated above and changing only write_bom to Omit preserves validity; the empty buffer needs no existing-record validation")]
         let core = RecordCore::<Dynamic>::build(Vec::new(), core_format, options)?;
         write_segments(core, values, max_bytes, open, format.emits_bom(), options)
     }
@@ -972,6 +981,116 @@ fn write_segment<W: io::Write>(part: &mut W, bytes: &[u8]) -> Result<(), Error> 
 #[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn serde_generation_rejects_invalid_formats_before_writing() {
+        let invalid = FormatOptions::CSV.delimiter(b'"');
+        let mut output = Vec::new();
+        for error in [
+            serialize_to_vec([7], invalid, EmitOptions::new()).unwrap_err(),
+            serialize_to_writer(&mut output, [7], invalid, EmitOptions::new()).unwrap_err(),
+        ] {
+            assert_eq!(error.kind(), ErrorKind::Configuration);
+            assert_eq!(error.to_string(), "delimiter and quote must be distinct");
+        }
+        assert_eq!(output, b"");
+    }
+
+    #[test]
+    fn dynamic_path_generators_propagate_file_creation_errors_and_append_without_headers() {
+        struct Row;
+        impl CsvEncode for Row {
+            fn csv_encode<V: crate::encoding::EncodeVisitor + ?Sized>(
+                &self,
+                visitor: &mut V,
+            ) -> Result<(), Error> {
+                visitor.visit_field(0, "heading", b"value")
+            }
+
+            fn field_names() -> &'static [&'static str] {
+                &["heading"]
+            }
+        }
+        let directory = test_directory("generation-errors");
+        let path = directory.join("absent").join("output.tsv");
+        let error =
+            encode_to_path(&path, [Row], FormatOptions::TSV, EmitOptions::new()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Io(io::ErrorKind::NotFound));
+        #[cfg(feature = "serde")]
+        {
+            let error =
+                serialize_to_path(&path, [7], FormatOptions::TSV, EmitOptions::new()).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Io(io::ErrorKind::NotFound));
+        }
+        for format in [FormatOptions::CSV, FormatOptions::TSV] {
+            let mut output = io::Cursor::new(Vec::new());
+            encode_append_writer(
+                &mut output,
+                [Row],
+                format,
+                EmitOptions::new().headers(crate::config::WriteHeaders::None),
+            )
+            .unwrap();
+            assert_eq!(output.into_inner(), b"value\n");
+        }
+    }
+
+    #[test]
+    fn segment_writing_returns_split_flush_and_drain_errors() {
+        struct Row;
+        impl CsvEncode for Row {
+            fn csv_encode<V: crate::encoding::EncodeVisitor + ?Sized>(
+                &self,
+                visitor: &mut V,
+            ) -> Result<(), Error> {
+                visitor.visit_field(0, "value", b"x")
+            }
+
+            fn field_names() -> &'static [&'static str] {
+                &["value"]
+            }
+        }
+
+        struct FaultySink {
+            fail_write: bool,
+        }
+        impl io::Write for FaultySink {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if self.fail_write {
+                    return Err(io::Error::other("segment write failure"));
+                }
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::other("segment flush failure"))
+            }
+        }
+
+        for (limit, chunk_size, count, fail_write) in [
+            (4, 8192, 3, true),
+            (4, 8192, 3, false),
+            (100, 1, 1, true),
+            (100, 8192, 1, true),
+        ] {
+            let options = EmitOptions::new()
+                .headers(crate::config::WriteHeaders::None)
+                .output_chunk_size(core::num::NonZeroUsize::new(chunk_size).expect("nonzero"));
+            let core = RecordCore::<Dynamic>::build(Vec::new(), FormatOptions::CSV, options)
+                .expect("valid configuration");
+            let error = write_segments(
+                core,
+                core::iter::repeat_with(|| Row).take(count),
+                SegmentLimit(limit),
+                |_| Ok(FaultySink { fail_write }),
+                false,
+                options,
+            )
+            .expect_err("sink failures must be returned");
+            assert_eq!(error.kind(), ErrorKind::Io(io::ErrorKind::Other));
+        }
+    }
 
     #[cfg(feature = "serde")]
     #[test]

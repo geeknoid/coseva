@@ -3,6 +3,9 @@
 # Fuzz seeds are raw input bytes, so their line endings must stay as written.
 crates/coseva/tests/__fuzz__/**/corpus/** -text
 
+# Index fixtures bind to exact source bytes, including record-ending CRLFs.
+crates/coseva/tests/fixtures/index/** -text whitespace=cr-at-eol
+
 *.png filter=lfs diff=lfs merge=lfs -text
 *.jpg filter=lfs diff=lfs merge=lfs -text
 *.ico filter=lfs diff=lfs merge=lfs -text

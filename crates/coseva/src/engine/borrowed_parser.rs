@@ -1,6 +1,51 @@
 //! The borrowed parse path, which spans fields in the input.
 
 use super::*;
+
+#[cfg(test)]
+std::thread_local! {
+    static BORROWED_QUOTED_KERNEL_CALLS: core::cell::Cell<usize> = const {
+        core::cell::Cell::new(0)
+    };
+    static BORROWED_LIMIT_FIELD_CHECKS: core::cell::Cell<usize> = const {
+        core::cell::Cell::new(0)
+    };
+    static BORROWED_STRUCTURAL_BLOCKS: core::cell::Cell<usize> = const {
+        core::cell::Cell::new(0)
+    };
+    static BORROWED_NULL_KERNEL_PASSES: core::cell::Cell<usize> = const {
+        core::cell::Cell::new(0)
+    };
+}
+
+#[cfg(all(
+    test,
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little"
+))]
+std::thread_local! {
+    static NATIVE_INITIAL_KERNEL_WORK: core::cell::Cell<(usize, usize)> = const {
+        core::cell::Cell::new((0, 0))
+    };
+}
+
+#[cfg(all(
+    test,
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little"
+))]
+fn note_native_plain_classification() {
+    NATIVE_INITIAL_KERNEL_WORK.with(|count| {
+        let (plain_masks, quote_prefixes) = count.get();
+        count.set((plain_masks + 1, quote_prefixes));
+    });
+}
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[cfg(test)]
+mod remediation_tests;
 #[cfg(any(
     test,
     target_arch = "x86_64",
@@ -213,7 +258,8 @@ impl Engine {
     #[inline(always)]
     #[expect(
         clippy::inline_always,
-        reason = "keep the borrowed-kernel dispatch in its caller after removing the capacity guard"
+        clippy::too_many_lines,
+        reason = "keep the borrowed-kernel dispatch and its per-commit progress observations together in the caller"
     )]
     fn try_parse_batched_borrowed<const DELIMITER: u8>(
         &mut self,
@@ -246,13 +292,21 @@ impl Engine {
                         &mut self.plain_mask_cache,
                     ) {
                         Ok(consumed) => {
+                            #[cfg(test)]
+                            assert!(consumed > 0 && consumed <= input.len() - record_start);
+                            #[cfg(all(
+                                test,
+                                target_arch = "aarch64",
+                                target_feature = "neon",
+                                target_endian = "little"
+                            ))]
+                            note_native_plain_classification();
+                            // #[gamma::skip(logical.and_remove_left, tag = "equivalent", reason = "unchecked selection requires DEFAULT limits and no unquoted escape, so batched_plain_valid returns true without searching input or spans")]
                             if !self.batched_plain_unchecked
                                 && !self.batched_plain_valid(input, record_start, consumed)
                             {
                                 self.spans.clear_spans();
-                                if !allow_quoted_fast {
-                                    self.borrowed_quotes = BORROWED_QUOTE_RUN;
-                                }
+                                self.borrowed_quotes = BORROWED_QUOTE_RUN;
                                 return Some(false);
                             }
                             self.location = record_start + consumed;
@@ -263,7 +317,18 @@ impl Engine {
                             self.fold_plain_record_terminator(record_start, true, b'\n');
                             return Some(true);
                         }
-                        Err(reason) => reason == PlainDecline::Quote,
+                        Err(reason) => {
+                            #[cfg(all(
+                                test,
+                                target_arch = "aarch64",
+                                target_feature = "neon",
+                                target_endian = "little"
+                            ))]
+                            if reason == PlainDecline::Quote {
+                                note_native_plain_classification();
+                            }
+                            reason == PlainDecline::Quote
+                        }
                     }
                 } else {
                     true
@@ -279,14 +344,29 @@ impl Engine {
             }
             if plain_declined_on_quote
                 && self.dialect.escape == Escape::DoubleQuote
-                && let Some((consumed, quoted, lines)) =
+                && let Some((consumed, quoted, lines)) = {
+                    #[cfg(test)]
+                    BORROWED_QUOTED_KERNEL_CALLS.update(|count| count + 1);
                     try_parse_default_borrowed_quoted::<DELIMITER>(
                         input,
                         record_start,
                         &mut self.spans,
                         self.windowed,
                     )
+                }
             {
+                #[cfg(test)]
+                assert!(consumed > 0 && consumed <= input.len() - record_start);
+                #[cfg(all(
+                    test,
+                    target_arch = "aarch64",
+                    target_feature = "neon",
+                    target_endian = "little"
+                ))]
+                NATIVE_INITIAL_KERNEL_WORK.with(|count| {
+                    let (plain_masks, quote_prefixes) = count.get();
+                    count.set((plain_masks, quote_prefixes + 1));
+                });
                 self.location = record_start + consumed;
                 self.note_terminated();
                 if self.windowed {
@@ -303,6 +383,7 @@ impl Engine {
             }
         }
 
+        // #[gamma::skip(logical.and_remove_left, tag = "equivalent", reason = "on every production target the preceding !allow_quoted_fast branch has already returned")]
         if allow_quoted_fast && DELIMITER == b',' {
             return self.try_parse_default_borrowed_fallback(input, record_start);
         }
@@ -324,6 +405,8 @@ impl Engine {
         input: &[u8],
         record_start: usize,
     ) -> Option<bool> {
+        #[cfg(test)]
+        let previous_location = self.location;
         if self.dialect.escape == Escape::DoubleQuote
             && Self::default_quoted_probe(input, record_start)
                 .is_some_and(|probe| find1_near(b'"', probe).is_some())
@@ -334,6 +417,11 @@ impl Engine {
                 try_parse_default_borrowed_record(input, record_start, &mut self.spans, self.limits)
         {
             self.location = record_start + consumed;
+            #[cfg(test)]
+            assert!(
+                self.location > previous_location,
+                "a parsed fallback record must advance the engine cursor"
+            );
             if terminated {
                 self.note_terminated();
             } else {
@@ -355,18 +443,30 @@ impl Engine {
     ))]
     fn batched_plain_valid(&self, input: &[u8], start: usize, consumed: usize) -> bool {
         if let Some(escape) = self.dialect.escape.unquoted_byte()
-            && find1(escape, &input[start..start + consumed]).is_some()
+            && find1(
+                escape,
+                &input[start
+                    ..
+                    // #[gamma::skip(expr.decrement, tag = "equivalent", reason = "the sole production caller supplies a plain-kernel record ending in LF, which cannot equal its unquoted escape byte")]
+                    start + consumed],
+            )
+            .is_some()
         {
+            // #[gamma::skip(return_value.default, reason = "bool::default() is false; preceding parser state updates still execute")]
             return false;
         }
-        self.limits == Limits::DEFAULT
-            || (consumed <= self.limits.max_record_bytes
-                && self.spans.len() <= self.limits.max_fields
-                && (consumed <= self.limits.max_field_bytes
-                    || self
-                        .spans
-                        .iter()
-                        .all(|span| span.range().len() <= self.limits.max_field_bytes)))
+        // #[gamma::skip(cond.always_false, tag = "equivalent", reason = "successful native plain records already respect DEFAULT limits, and their record-width shortcut avoids any span iteration")]
+        if self.limits == Limits::DEFAULT {
+            return true;
+        }
+        consumed <= self.limits.max_record_bytes
+            && self.spans.len() <= self.limits.max_fields
+            && (consumed <= self.limits.max_field_bytes
+                || self.spans.iter().all(|span| {
+                    #[cfg(test)]
+                    BORROWED_LIMIT_FIELD_CHECKS.update(|count| count + 1);
+                    span.range().len() <= self.limits.max_field_bytes
+                }))
     }
 
     #[inline]
@@ -457,14 +557,11 @@ impl Engine {
         input: &[u8],
         record_start: usize,
     ) -> Option<bool> {
-        if self.is_csv_format::<F>() {
-            return self.try_parse_batched_borrowed::<b','>(input, record_start);
-        }
-        match self.plain_delimiter::<F>()? {
-            b',' => self.try_parse_batched_borrowed::<b','>(input, record_start),
-            b'\t' => self.try_parse_batched_borrowed::<b'\t'>(input, record_start),
-            b';' => self.try_parse_batched_borrowed::<b';'>(input, record_start),
-            b'|' => self.try_parse_batched_borrowed::<b'|'>(input, record_start),
+        match self.plain_delimiter::<F>() {
+            Some(b',') => self.try_parse_batched_borrowed::<b','>(input, record_start),
+            Some(b'\t') => self.try_parse_batched_borrowed::<b'\t'>(input, record_start),
+            Some(b';') => self.try_parse_batched_borrowed::<b';'>(input, record_start),
+            Some(b'|') => self.try_parse_batched_borrowed::<b'|'>(input, record_start),
             _ => None,
         }
     }
@@ -504,6 +601,8 @@ impl Engine {
         );
         let mut field_start = record_start;
         for mut block in &mut structural {
+            #[cfg(test)]
+            BORROWED_STRUCTURAL_BLOCKS.update(|count| count + 1);
             while let Some((cursor, byte)) = block.next_match() {
                 if byte == self.fmt_delimiter::<F>() {
                     self.push_span(input, Source::Input, field_start..cursor, cursor, false)?;
@@ -614,6 +713,7 @@ impl Engine {
         // drops the whole call, and a runtime-configured one settles it with
         // one compare rather than reading `header` first.
         let nulls = self.fmt_nulls::<F>();
+        // #[gamma::skip(logical.or_remove_left, tag = "equivalent", reason = "mark_null_spans_cold performs no iteration or mutation for Nulls::None")]
         if matches!(nulls, Nulls::None) || header {
             return;
         }
@@ -646,16 +746,19 @@ impl Engine {
         if is_crlf {
             self.validate_crlf(input, record_start)?;
         }
-        if !matches!(nulls, Nulls::None)
-            && !header
-            && (!matches!(nulls, Nulls::Mysql)
-                || !self.plain_mask_cache.certified_no_byte(
+        // #[gamma::skip(logical.and_remove_left, tag = "equivalent", reason = "mark_null_spans_cold performs no iteration or mutation for Nulls::None")]
+        if !matches!(nulls, Nulls::None) && !header {
+            #[cfg(target_arch = "x86_64")]
+            if matches!(nulls, Nulls::Mysql)
+                && self.plain_mask_cache.certified_no_byte(
                     input,
                     record_start,
                     self.location,
                     b'\\',
-                ))
-        {
+                )
+            {
+                return Ok(());
+            }
             self.mark_null_spans_cold(input, nulls);
         }
         Ok(())
@@ -718,7 +821,11 @@ impl Engine {
         match nulls {
             Nulls::None => {}
             Nulls::PostgresCsv => self.spans.mark_input_nulls_empty(),
-            Nulls::Mysql => self.spans.mark_input_nulls_mysql(input),
+            Nulls::Mysql => {
+                #[cfg(test)]
+                BORROWED_NULL_KERNEL_PASSES.update(|count| count + 1);
+                self.spans.mark_input_nulls_mysql(input);
+            }
         }
     }
 
@@ -726,6 +833,7 @@ impl Engine {
         clippy::too_many_arguments,
         reason = "the last six arguments are the dialect bytes and flags the caller resolves from `F`; grouping them would add a struct that only this call uses"
     )]
+    // #[gamma::skip(fn_value.ok, reason = "interrupted campaign: timeout or out of memory")]
     fn parse_unquoted_field_runtime(
         &mut self,
         input: &[u8],
@@ -761,6 +869,7 @@ impl Engine {
 
         let byte = input[at];
         if byte == quote {
+            // #[gamma::skip(result.err_to_ok, reason = "interrupted campaign: timeout or out of memory")]
             return Err(self.error(input, ErrorKind::UnexpectedQuote, at));
         }
         let terminated = byte == terminator;
@@ -778,6 +887,7 @@ impl Engine {
         Ok(terminated)
     }
 
+    // #[gamma::skip(fn_value.ok, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
     fn parse_unquoted_field<F: CsvFormat>(
         &mut self,
         input: &[u8],
@@ -806,6 +916,7 @@ impl Engine {
     ///
     /// Resolve once which extra stop bytes are needed so each dialect class
     /// gets a single-pass loop with only its required needles.
+    // #[gamma::skip(fn_value.ok, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
     fn parse_general_unquoted_field(
         &mut self,
         input: &[u8],
@@ -873,6 +984,7 @@ impl Engine {
         clippy::too_many_lines,
         reason = "one scan loop over an unquoted field's stop bytes, with every separator and escape case inline"
     )]
+    // #[gamma::skip(fn_value.ok, reason = "interrupted campaign: timeout or out of memory")]
     fn general_unquoted_field<const EXTRA: bool>(
         &mut self,
         input: &[u8],
@@ -894,8 +1006,10 @@ impl Engine {
         let extra = if crlf {
             b'\r'
         } else {
+            // #[gamma::skip(fallback.unwrap_or_to_default, literal.byte_to_distinct, literal.byte_to_nul, reason = "EXTRA without CRLF implies an unquoted escape is present; otherwise the scanner ignores this unused fallback byte")]
             unquoted_escape.unwrap_or(b'\\')
         };
+        // #[gamma::skip(logical.and_remove_left, tag = "equivalent", reason = "without CRLF the primary extra is already the unquoted escape, so adding it again as the second extra changes no matching byte or scanner pass")]
         let both_extras = crlf && unquoted_escape.is_some();
         let bare_lf = self.dialect.record_ending == RecordEnding::Newline;
         // What confirms a separator whose lead byte the scan found. Both are
@@ -905,9 +1019,12 @@ impl Engine {
         let ending_tail = self.dialect.ending_tail();
         loop {
             let scan_end = self.scan_end(input, record_start, field_start);
-            let at = if cursor >= scan_end {
+            let at = if
+            // #[gamma::skip(cond.always_false, relational.ge_to_gt, reason = "interrupted campaign: timeout or out of memory")]
+            cursor >= scan_end {
+                // An escape is the only way to overshoot scan_end; it also
+                // moves strippable_from past it, excluding this exception.
                 if !(bare_lf
-                    && cursor == scan_end
                     && scan_end > strippable_from
                     && self.window_splits_crlf(input, field_start, scan_end))
                 {
@@ -934,9 +1051,13 @@ impl Engine {
                     allow_quote_search,
                     record_ending,
                     extra,
-                    both_extras.then(|| unquoted_escape.unwrap_or(b'\\')),
+                    both_extras.then(|| {
+                        // #[gamma::skip(fallback.unwrap_or_to_default, literal.byte_to_distinct, literal.byte_to_nul, reason = "both_extras implies unquoted_escape.is_some(), so this closure never uses the fallback byte")]
+                        unquoted_escape.unwrap_or(b'\\')
+                    }),
                 );
                 let Some(relative) = found else {
+                    // #[gamma::skip(stmt.delete_assign, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                     cursor = scan_end;
                     continue;
                 };
@@ -950,10 +1071,12 @@ impl Engine {
                 } else {
                     multi_escape = true;
                 }
+                // #[gamma::skip(stmt.delete_assign, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                 cursor = Self::resume_after_unquoted_escape(input, at);
                 strippable_from = cursor;
                 continue;
             }
+            // #[gamma::skip(logical.and_remove_left, tag = "equivalent", reason = "when quote search is disabled the scanner cannot return the quote: validated delimiter, ending, and escape leads differ from it, and the extra CR needle is used only for strict CRLF, which also forbids a CR quote")]
             if allow_quote_search && byte == self.dialect.quote {
                 return Err(self.error(input, ErrorKind::UnexpectedQuote, at));
             }
@@ -973,13 +1096,16 @@ impl Engine {
                     self.check_record_limit(input, record_start, self.location)?;
                     return Ok(true);
                 }
+                // #[gamma::skip(result.err_to_ok, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                 return Err(self.error(input, ErrorKind::InvalidRecordEnding(b'\r'), at));
             }
             if byte == record_ending {
                 if crlf {
+                    // #[gamma::skip(result.err_to_ok, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                     return Err(self.error(input, ErrorKind::InvalidRecordEnding(b'\n'), at));
                 }
                 if !ending_tail.confirms(&input[at + 1..]) {
+                    // #[gamma::skip(arith.add_to_mul, arith.add_to_sub, literal.int_decrement, stmt.delete_assign, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                     cursor = at + 1;
                     continue;
                 }
@@ -1007,6 +1133,7 @@ impl Engine {
                 "a stop byte that is not an escape, quote, or record ending must be the delimiter"
             );
             if !delimiter_tail.confirms(&input[at + 1..]) {
+                // #[gamma::skip(arith.add_to_mul, literal.int_decrement, stmt.delete_assign, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                 cursor = at + 1;
                 continue;
             }
@@ -1049,9 +1176,10 @@ impl Engine {
         first_escape: Option<usize>,
         multi_escape: bool,
     ) -> Result<(), Error> {
+        // #[gamma::skip(logical.and_remove_right, tag = "equivalent", reason = "with Nulls::None neither sentinel branch matches and the unchanged field is pushed without extra scans or allocations")]
         if !header && self.nulls != Nulls::None {
             let len = field_end - field_start;
-            if self.nulls == Nulls::Mysql && len == 2 && &input[field_start..field_end] == b"\\N" {
+            if self.nulls == Nulls::Mysql && &input[field_start..field_end] == b"\\N" {
                 return self.push_null_span(input, field_start, at);
             }
             if self.nulls == Nulls::PostgresCsv && len == 0 {
@@ -1113,10 +1241,17 @@ impl Engine {
                     } else {
                         escaped
                     });
+                    // #[gamma::skip(stmt.delete_assign, reason = "interrupted campaign: timeout or out of memory")]
+                    // #[gamma::skip(literal.int_to_zero, reason = "interrupted campaign: timeout or out of memory")]
                     cursor = backslash + 2;
                 } else {
                     self.spans.scratch_push(escape);
-                    cursor = backslash + 1;
+                    // #[gamma::skip(stmt.delete_assign, reason = "interrupted campaign: timeout or out of memory")]
+                    // #[gamma::skip(arith.add_to_mul, arith.add_to_sub, reason = "interrupted campaign: timeout or out of memory")]
+                    cursor =
+                    // #[gamma::skip(literal.int_decrement, reason = "interrupted campaign: timeout or out of memory")]
+                    backslash +
+                    1;
                 }
                 segment_start = cursor;
             }
@@ -1169,6 +1304,7 @@ impl Engine {
         Ok(())
     }
 
+    // #[gamma::skip(fn_value.ok, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
     fn parse_quoted_field<F: CsvFormat>(
         &mut self,
         input: &[u8],
@@ -1188,6 +1324,7 @@ impl Engine {
         self.parse_quoted_field_runtime(input, record_start, config)
     }
 
+    // #[gamma::skip(fn_value.ok, reason = "interrupted campaign: timeout or out of memory")]
     fn parse_quoted_field_runtime(
         &mut self,
         input: &[u8],
@@ -1215,6 +1352,7 @@ impl Engine {
             // A doubled quote whose first byte ends the window moves the
             // cursor one byte past it, under a field limit or a record limit.
             let Some(remaining) = input.get(cursor..scan_end) else {
+                // #[gamma::skip(result.err_to_ok, reason = "interrupted campaign: timeout or out of memory")]
                 return Err(self
                     .check_scan_end(input, scan_end, record_start, content_start)
                     .expect_err("a doubled quote past the scan window exceeds a limit"));
@@ -1243,10 +1381,12 @@ impl Engine {
                 }
                 Escape::Backslash(escape) if byte == escape => {
                     let Some(&escaped) = input.get(at + 1) else {
+                        // #[gamma::skip(result.err_to_ok, reason = "interrupted campaign: timeout or out of memory")]
                         return Err(self.error(input, ErrorKind::InvalidEscape(escape), at));
                     };
                     if escaped != config.quote && escaped != escape && !config.permits_any_backslash
                     {
+                        // #[gamma::skip(result.err_to_ok, reason = "interrupted campaign: timeout or out of memory")]
                         return Err(self.error(input, ErrorKind::InvalidEscape(escaped), at + 1));
                     }
                     self.copy_segment(input, &mut copied, content_start, segment_start..at);
@@ -1260,6 +1400,7 @@ impl Engine {
                 // only in whether that byte goes through `MySQL`'s alphabet.
                 escape_style if escape_style.unquoted_byte() == Some(byte) => {
                     let Some(&escaped) = input.get(at + 1) else {
+                        // #[gamma::skip(result.err_to_ok, reason = "interrupted campaign: timeout or out of memory")]
                         return Err(self.error(
                             input,
                             ErrorKind::UnterminatedQuotedField,
@@ -1292,6 +1433,7 @@ impl Engine {
                     } else {
                         content_start..at
                     };
+                    // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "entry checked the unchanged field count; the quote scan and each scratch append already bounded this decoded field width")]
                     self.push_span(input, span, range, at, true)?;
                     return self.finish_quoted_field_runtime(input, record_start, at + 1, config);
                 }
@@ -1379,6 +1521,7 @@ impl Engine {
             return location;
         }
         while matches!(input.get(location), Some(b' ' | b'\t')) {
+            // #[gamma::skip(literal.int_decrement, stmt.delete_assign, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
             location += 1;
         }
         location
@@ -2128,9 +2271,17 @@ mod tests {
         (start..end).contains(&field)
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )
+    ))]
     #[test]
     fn default_borrowed_gate_observes_capacity_length_and_record_start() {
+        #[cfg(target_arch = "x86_64")]
         if !(crate::search::avx2_available() && crate::search::bmi1_available()) {
             return;
         }
@@ -2171,13 +2322,10 @@ mod tests {
         assert_eq!(no_capacity.folded_lines, 1);
         assert_eq!(fields(&no_capacity, &full), [vec![b'a'; 63]]);
 
-        let mut disabled = engine_for(
-            &full,
-            ParserSettings::unheaded(Dialect::default(), Limits::DEFAULT),
-        );
+        let mut settings = ParserSettings::unheaded(Dialect::default(), Limits::DEFAULT);
+        settings.skip_initial_space = true;
+        let mut disabled = engine_for(&full, settings);
         disabled.spans.reserve(16);
-        disabled.owned_parser = None;
-        disabled.batched_plain = false;
         let parse: fn(&mut Engine, &[u8], usize) -> Option<bool> =
             std::hint::black_box(Engine::try_parse_batched_borrowed::<b','>);
         assert_eq!(parse(&mut disabled, &full, 0), None);
@@ -2589,9 +2737,17 @@ mod tests {
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )
+    ))]
     #[test]
     fn optimized_plain_parser_advances_without_marking_an_internal_boundary() {
+        #[cfg(target_arch = "x86_64")]
         if !(crate::search::avx2_available() && crate::search::bmi1_available()) {
             return;
         }

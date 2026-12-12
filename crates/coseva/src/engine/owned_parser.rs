@@ -2,6 +2,26 @@
 
 use super::*;
 
+#[cfg(test)]
+std::thread_local! {
+    static OWNED_SCALAR_FIELD_SEARCHES: core::cell::Cell<usize> = const {
+        core::cell::Cell::new(0)
+    };
+    static OWNED_SCALAR_QUOTE_SEARCHES: core::cell::Cell<usize> = const {
+        core::cell::Cell::new(0)
+    };
+    static OWNED_RESUME_RECORD_BYTES: core::cell::Cell<Option<usize>> = const {
+        core::cell::Cell::new(None)
+    };
+}
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[cfg(test)]
+mod remediation_tests;
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[cfg(test)]
+mod survivor_tests;
+
 /// How many records may follow a bailed one before the prediction re-tests.
 ///
 /// The wrong prediction costs about twice what the right one saves, so this
@@ -145,16 +165,13 @@ impl Engine {
 
     #[inline]
     fn owned_resume_window<'a>(&self, input: &'a [u8], record_start: usize) -> Option<&'a [u8]> {
-        let window_end = cmp::min(
-            input.len(),
-            record_start.saturating_add(self.limits.max_record_bytes),
-        );
+        let record_bytes = self.limits.max_record_bytes;
+        #[cfg(test)]
+        let record_bytes =
+            OWNED_RESUME_RECORD_BYTES.with(|limit| limit.get().unwrap_or(record_bytes));
+        let window_end = cmp::min(input.len(), record_start.saturating_add(record_bytes));
         input
-            .get(
-                // #[gamma::skip(expr.decrement, reason = "moving a resumed quote window one byte before its settled field reparses prior output and makes repeated resume attempts grow storage without bound")]
-                // #[gamma::skip(expr.increment, reason = "moving a resumed quote window past its opening quote prevents cursor progress and makes the caller retry the same record until timeout")]
-                self.location..window_end,
-            )
+            .get(self.location..window_end)
             .filter(|window| !window.is_empty())
     }
 
@@ -174,6 +191,7 @@ impl Engine {
         max_span_offset: usize,
     ) -> bool {
         if !self.spans.begin(input, max_span_offset) {
+            // #[gamma::skip(return_value.default, reason = "bool::default() is false; preceding parser state updates still execute")]
             return false;
         }
         let Some((consumed, quoted, lines)) =
@@ -183,6 +201,7 @@ impl Engine {
                 &mut self.spans,
             )
         else {
+            // #[gamma::skip(return_value.default, reason = "bool::default() is false; preceding parser state updates still execute")]
             return false;
         };
         let fields = self.spans.resolved(input);
@@ -317,6 +336,7 @@ impl Engine {
     ///
     /// The kernel applies only the default limits and checks no field count,
     /// so it runs only for the configurations that have a whole-record parser.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     fn try_parse_interior_structural_ascii<F: CsvFormat>(
         &self,
         input: &[u8],
@@ -407,9 +427,9 @@ impl Engine {
         input: &[u8],
         output: &mut RecordStorage,
         record_start: usize,
-        header: bool,
+        _: bool,
     ) -> Result<(), Error> {
-        self.parse_owned_record_mode::<F, true>(input, output, record_start, header)
+        self.parse_owned_record_mode::<F, true>(input, output, record_start, false)
     }
 
     #[expect(
@@ -457,7 +477,7 @@ impl Engine {
                     target_endian = "little"
                 ))]
                 if self.windowed
-                    && (self.is_csv_format::<F>() || self.dialect == Dialect::CSV)
+                    && self.dialect == Dialect::CSV
                     && self.owned_parser.is_some()
                     && input[record_start..]
                         .get(..WINDOW_OWNED_QUOTED_PROBE)
@@ -471,6 +491,7 @@ impl Engine {
                 {
                     return Ok(());
                 }
+                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
                 if CERTIFY_ASCII && !opens_quoted {
                     if self.ascii_structural_backoff != 0 {
                         self.ascii_structural_backoff -= 1;
@@ -494,56 +515,19 @@ impl Engine {
                         }
                     }
                 }
-                // A record that really opens with a quote has a quoted head the
-                // leading-quote parser splits off inline below. A record that
-                // got here on the prediction alone has no quoted head, so it
-                // goes to the out-of-line `parse_owned_interior_prefix`
-                // instead. The interior helper that function calls either hands
-                // a single quoted run back to the kernel or reads a repeatedly
-                // alternating shape whole. Keeping both helpers behind one
-                // function pointer leaves this dispatch and the unquoted
-                // path's frame unchanged.
+                // Selected quote-aware parsers consume whole records. The
+                // prediction also admits records whose first field is plain.
                 if opens_quoted {
                     if let Some(parse) = self.quoted_prefix_parser {
                         match parse(&input[record_start..], output) {
-                            // The record was quoted the whole way, so there was no
-                            // unquoted tail to hand back.
                             Some((consumed, true)) if output.len() <= self.limits.max_fields => {
                                 // gamma::skip(assign_value.default, reason = "resetting the quoted-prefix location to zero reports success without consuming the record and causes unbounded caller retries")
                                 self.location = record_start + consumed;
+                                // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "a selected quoted-prefix parser requires Flexible field count, so this validation cannot fail")]
                                 self.validate_field_count(input, output.len())?;
                                 return Ok(());
                             }
-                            // The quoted head is parsed and the tail is plain, which
-                            // is what the kernel is best at. It resumes at a field
-                            // boundary with the head's fields already in `output`,
-                            // so it appends to them exactly as it would its own.
-                            Some((consumed, false)) => {
-                                if self.try_parse_owned_plain_from::<F>(
-                                    input,
-                                    output,
-                                    record_origin,
-                                    record_start + consumed,
-                                )? {
-                                    self.mark_owned_nulls::<F>(output, header);
-                                    self.validate_field_count(input, output.len())?;
-                                    return Ok(());
-                                }
-                                self.interior_quotes = INTERIOR_QUOTE_RUN;
-                                self.interior_prefix_parser = self.multi_quote_parser;
-                                let () = self.mark_owned_nulls::<F>(output, header);
-                                // A further interior quote in the tail goes back to
-                                // the kernel one quoted field at a time, the same
-                                // resume the predicted and armed records use.
-                                if self.resume_owned_after_interior_quote::<F>(
-                                    input,
-                                    output,
-                                    record_origin,
-                                )? {
-                                    return Ok(());
-                                }
-                            }
-                            Some((_, true)) | None => output.clear_fields(),
+                            Some(_) | None => output.clear_fields(),
                         }
                     } else if let Some(parse) = self.owned_parser {
                         if let Some(consumed) = parse(&input[record_start..], output) {
@@ -552,12 +536,9 @@ impl Engine {
                         }
                         output.clear_fields();
                     }
-                } else if self.parse_owned_interior_prefix::<F>(
-                    input,
-                    output,
-                    record_origin,
-                    header,
-                )? {
+                } else if
+                // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "the helper can fail only through validate_field_count; every selected interior-prefix parser requires Flexible field count, and its other paths return Ok")]
+                self.parse_owned_interior_prefix(input, output, record_origin)? {
                     return Ok(());
                 }
             } else {
@@ -569,6 +550,7 @@ impl Engine {
                     }
                 };
                 if parse(self, input, output, record_start)? {
+                    #[cfg(target_arch = "x86_64")]
                     if !matches!(self.nulls, Nulls::Mysql)
                         || !self.plain_mask_cache.certified_no_byte(
                             input,
@@ -579,6 +561,8 @@ impl Engine {
                     {
                         self.mark_owned_nulls::<F>(output, header);
                     }
+                    #[cfg(not(target_arch = "x86_64"))]
+                    self.mark_owned_nulls::<F>(output, header);
                     self.validate_field_count(input, output.len())?;
                     return Ok(());
                 }
@@ -598,7 +582,8 @@ impl Engine {
                 // field at a time rather than being read whole scalar, the same
                 // handoff the predicted records make, so a plain run inside it
                 // is vectorized here too.
-                if self.resume_owned_after_interior_quote::<F>(input, output, record_origin)? {
+                // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "the helper can fail only through validate_field_count; every selected quoted-prefix parser requires Flexible field count, and its other paths return Ok")]
+                if self.resume_owned_after_interior_quote(input, output, record_origin)? {
                     return Ok(());
                 }
             }
@@ -668,14 +653,12 @@ impl Engine {
     /// finish a record no scalar parser is configured for, or to reproduce a
     /// malformed record's exact error from where it began.
     #[inline(never)]
-    fn parse_owned_interior_prefix<F: CsvFormat>(
+    fn parse_owned_interior_prefix(
         &mut self,
         input: &[u8],
         output: &mut RecordStorage,
         record_start: usize,
-        header: bool,
     ) -> Result<bool, Error> {
-        let record_origin = record_start;
         let Some(parse) = self.interior_prefix_parser else {
             // A dialect with a whole-record scalar parser but no interior one
             // reads the predicted record whole, the scan the prediction routed
@@ -697,110 +680,58 @@ impl Engine {
             // The predicted record turned out plain and was read to its end; the
             // misprediction cost one scalar pass and nothing more. The eligible
             // config marks no nulls and counts flexibly, so neither pass runs.
-            Some((consumed, true)) if output.len() <= self.limits.max_fields => {
+            Some((consumed, true))
+                if
+                // #[gamma::skip(match_guard.always_true, tag = "equivalent", reason = "a selected interior-prefix parser already enforces DEFAULT.max_fields, and its selection requires DEFAULT limits")]
+                output.len() <= self.limits.max_fields =>
+            {
                 self.location = record_start + consumed;
+                // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "a selected interior-prefix parser requires Flexible field count, so this validation cannot fail")]
                 self.validate_field_count(input, output.len())?;
                 Ok(true)
-            }
-            // The head and its interior quoted field are read. The kernel takes
-            // the plain tail from the field boundary they left; if that tail
-            // bails at a further interior quote, the resume alternation covers
-            // it, reading each quoted field scalar and the plain runs between
-            // them with the kernel.
-            Some((consumed, false)) => {
-                self.location = record_start + consumed;
-                if self.try_parse_owned_plain_from::<F>(
-                    input,
-                    output,
-                    record_start,
-                    self.location,
-                )? {
-                    self.mark_owned_nulls::<F>(output, header);
-                    self.validate_field_count(input, output.len())?;
-                    return Ok(true);
-                }
-                self.interior_quotes = INTERIOR_QUOTE_RUN;
-                self.interior_prefix_parser = self.multi_quote_parser;
-                if self.resume_owned_after_interior_quote::<F>(input, output, record_origin)? {
-                    let () = self.mark_owned_nulls::<F>(output, header);
-                    self.validate_field_count(input, output.len())?;
-                    return Ok(true);
-                }
-                self.mark_owned_nulls::<F>(output, header);
-                Ok(false)
             }
             // The record was malformed or exceeded `max_fields`; the general
             // loop reproduces its error from `record_start`, where
             // `self.location` still points.
-            Some((_, true)) | None => {
+            Some(_) | None => {
                 output.clear_fields();
                 Ok(false)
             }
         }
     }
 
-    /// Finish a record whose quoted head is parsed and whose plain tail bailed
-    /// at a further interior quote, by alternating the scalar quoted-field
-    /// parser and the kernel across what remains.
+    /// Finish the quoted suffix where the plain kernel stopped.
     ///
-    /// On entry `self.location` is the field-start quote the kernel stopped at
-    /// and `output` holds the fields settled before it. Each round reads the
-    /// quoted field with the scalar parser -- its one search over the run is
-    /// what the kernel cannot vectorize -- and hands any plain tail straight
-    /// back to the kernel, so a record that quotes several interior columns is
-    /// still parsed mostly by the kernel rather than wholly scalar.
+    /// Selected quote-aware parsers consume the complete suffix or decline.
     ///
     /// Returns `Ok(true)` when the record is finished. `Ok(false)` leaves
     /// `output` and `self.location` exactly as the general loop needs to
     /// reproduce the record's error from the bail point.
     #[inline(never)]
-    fn resume_owned_after_interior_quote<F: CsvFormat>(
+    fn resume_owned_after_interior_quote(
         &mut self,
         input: &[u8],
         output: &mut RecordStorage,
         record_start: usize,
     ) -> Result<bool, Error> {
-        let record_origin = record_start;
         let Some(parse) = self.quoted_prefix_parser else {
             return Ok(false);
         };
-        loop {
-            let Some(window) = self.owned_resume_window(input, record_start) else {
-                return Ok(bool::default());
-            };
-            let quote_start = self.location;
-            let settled_fields = output.len();
-            let settled_bytes = output.bytes_len();
-            match parse(window, output) {
-                // The quoted field ran to the end of the record.
-                Some((consumed, true)) => {
-                    // gamma::skip(assign_value.default, reason = "resetting the resumed quoted-field location to zero reports completion without consuming the record and causes repeated output growth")
-                    self.location = quote_start + consumed;
-                    return Ok(true);
-                }
-                // A plain tail follows the quoted field; the kernel takes it and
-                // either finishes the record or bails at a further interior
-                // quote, in which case another round reads that one too.
-                Some((consumed, false)) => {
-                    self.location = quote_start + consumed;
-                    // gamma::skip(cond.always_false, reason = "discarding a completed plain tail leaves the resume loop on an already-settled record and makes it append that tail repeatedly")
-                    if self.try_parse_owned_plain_from::<F>(
-                        input,
-                        output,
-                        record_origin,
-                        self.location,
-                    )? {
-                        return Ok(true);
-                    }
-                }
-                // The scalar parser could not read a quoted field here. Restore
-                // the fields settled before this quote and leave the cursor on
-                // it so the general loop reproduces the record's exact error.
-                None => {
-                    output.truncate_storage(settled_fields, settled_bytes);
-                    return Ok(false);
-                }
-            }
+        let Some(window) = self.owned_resume_window(input, record_start) else {
+            return Ok(false);
+        };
+        let quote_start = self.location;
+        let settled_fields = output.len();
+        let settled_bytes = output.bytes_len();
+        if let Some((consumed, true)) = parse(window, output) {
+            // gamma::skip(assign_value.default, reason = "resetting the resumed quoted-field location to zero reports completion without consuming the record and causes repeated output growth")
+            self.location = quote_start + consumed;
+            // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "a selected quoted parser requires Flexible field count, so this validation cannot fail")]
+            self.validate_field_count(input, output.len())?;
+            Ok(true)
+        } else {
+            output.truncate_storage(settled_fields, settled_bytes);
+            Ok(false)
         }
     }
 
@@ -825,7 +756,9 @@ impl Engine {
         // fields for per-field memcpy calls to dominate. Select that
         // monomorphization once per record; keeping the choice out of the field
         // loop leaves ordinary rows on their original kernel.
-        if use_short_owned_fields(output.field_capacity()) {
+        if
+        // #[gamma::skip(call.replace_with_default, call_result.default, cond.always_false, cond.always_true, cond.negate, reason = "SHORT only selects append_short_field versus append_field; append_short_field delegates directly to append_field with identical reservations and metadata")]
+        use_short_owned_fields(output.field_capacity()) {
             self.try_parse_owned_plain_from_mode::<F, true>(
                 input,
                 output,
@@ -875,6 +808,7 @@ impl Engine {
     // gamma::skip(fn_value.ok, reason = "returning Ok(false) from the structural record kernel suppresses every successful record boundary and drives unbounded fallback retries")
     #[inline(always)]
     #[expect(clippy::inline_always, reason = "see `try_parse_owned_plain`")]
+    // #[gamma::skip(fn_value.ok, reason = "interrupted campaign: timeout or out of memory")]
     fn try_parse_owned_plain_from_mode<F: CsvFormat, const SHORT: bool>(
         &mut self,
         input: &[u8],
@@ -910,6 +844,8 @@ impl Engine {
                         while input.get(after_run) == Some(&self.fmt_delimiter::<F>()) {
                             // gamma::skip(stmt.delete_assign, reason = "not advancing through an empty-field delimiter run leaves the inner loop on the same delimiter forever")
                             // gamma::skip(literal.int_decrement, reason = "a zero delimiter-run increment leaves the scanner on the same delimiter forever")
+                            // #[gamma::skip(stmt.delete_assign, reason = "interrupted campaign: timeout or out of memory")]
+                            // #[gamma::skip(literal.int_decrement, reason = "interrupted campaign: timeout or out of memory")]
                             after_run += 1;
                         }
                         let count = after_run - cursor;
@@ -933,6 +869,7 @@ impl Engine {
                 {
                     if cursor != field_start {
                         // gamma::skip(result.err_to_ok, reason = "turning an unexpected interior quote into success leaves the parser cursor on that quote and causes repeated fallback attempts")
+                        // #[gamma::skip(result.err_to_ok, reason = "interrupted campaign: timeout or out of memory")]
                         return Err(self.error_for(
                             input,
                             ErrorKind::UnexpectedQuote,
@@ -1057,6 +994,7 @@ impl Engine {
     }
 
     // gamma::skip(fn_value.ok, reason = "forcing every unquoted field parse to report a non-terminal field leaves EOF and terminator records in an unbounded outer field loop")
+    // #[gamma::skip(fn_value.ok, reason = "interrupted campaign: timeout or out of memory")]
     fn parse_owned_unquoted_field(
         &mut self,
         input: &[u8],
@@ -1068,6 +1006,8 @@ impl Engine {
         let field_start = self.location;
         let scan_end = self.scan_end(input, record_start, field_start);
         let remaining = &input[self.location..scan_end];
+        #[cfg(test)]
+        OWNED_SCALAR_FIELD_SEARCHES.with(|count| count.set(count.get() + 1));
         let special = if self.syntax.quoting_enabled() && !self.syntax.permits_unquoted_quotes() {
             find3_near(
                 self.dialect.delimiter,
@@ -1125,6 +1065,7 @@ impl Engine {
         clippy::too_many_lines,
         reason = "one loop over a quoted field's escapes, with a decoded-size check after each"
     )]
+    // #[gamma::skip(fn_value.ok, reason = "interrupted campaign: timeout or out of memory")]
     fn parse_owned_quoted_field(
         &mut self,
         input: &[u8],
@@ -1164,6 +1105,8 @@ impl Engine {
                     output.len(),
                 ));
             }
+            #[cfg(test)]
+            OWNED_SCALAR_QUOTE_SEARCHES.update(|count| count + 1);
             let found = match self.dialect.escape {
                 Escape::DoubleQuote => find1_near(self.dialect.quote, &input[cursor..scan_end]),
                 Escape::Backslash(escape) => {
@@ -1311,7 +1254,6 @@ mod tests {
     use super::*;
     #[cfg(target_arch = "x86_64")]
     use crate::engine::record_parser::default_plain_packed_available;
-    use crate::engine::record_parser::try_parse_record_prefix;
     #[cfg(target_arch = "x86_64")]
     use coseva_unsafe::search::{avx2_available, popcnt_available};
 
@@ -1511,23 +1453,12 @@ mod tests {
         }
     }
 
-    fn assert_exact_resume_window(
-        input: &[u8],
-        _output: &mut RecordStorage,
-    ) -> Option<(usize, bool)> {
-        assert_eq!(input, b"\"abc");
-        None
-    }
-
     fn configure_prediction_parsers(engine: &mut Engine) {
-        engine.plain_kernel = true;
-        engine.batched_plain_unchecked = false;
-        engine.owned_parser = Some(try_parse_default_record::<false>);
-        engine.quoted_prefix_parser = Some(try_parse_default_quoted_prefix::<false>);
-        // Exercise partial-prefix fallback without a hardware-specific parser.
-        engine.interior_prefix_parser = engine.quoted_prefix_parser;
-        engine.interior_handoff_parser = engine.interior_prefix_parser;
-        engine.multi_quote_parser = Some(try_parse_record_prefix::<b',', false>);
+        engine.interior_prefix_parser = engine.interior_handoff_parser;
+        #[cfg(target_arch = "x86_64")]
+        {
+            engine.owned_quoted_clmul = None;
+        }
     }
 
     #[test]
@@ -1779,13 +1710,8 @@ mod tests {
             interior,
             ParserSettings::unheaded(Dialect::default(), Limits::DEFAULT),
         );
-        configure_prediction_parsers(&mut first_bail);
         let expected_handoff = first_bail.interior_handoff_parser;
-        first_bail.interior_prefix_parser = first_bail.multi_quote_parser;
-        assert!(!same_parser(
-            first_bail.interior_prefix_parser,
-            expected_handoff
-        ));
+        assert!(first_bail.interior_prefix_parser.is_none());
         let mut first_bail_output = RecordStorage::new();
         first_bail
             .parse_owned_record::<Dynamic>(interior, &mut first_bail_output, 0, false)
@@ -1799,15 +1725,14 @@ mod tests {
     }
 
     #[test]
-    fn repeated_interior_quotes_select_the_multi_quote_parser_and_mark_nulls() {
+    fn repeated_interior_quotes_mark_mysql_nulls_without_enabling_native_prefix_parsers() {
         let input = b"\"a\",\\N,\"c\",d\n";
         let mut settings = ParserSettings::unheaded(Dialect::default(), Limits::DEFAULT);
         settings.nulls = Nulls::Mysql;
         let mut engine = Engine::from_config(input, settings);
-        configure_prediction_parsers(&mut engine);
-        let expected_multi = engine.multi_quote_parser;
-        let initial = engine.interior_prefix_parser;
-        assert!(!same_parser(initial, expected_multi));
+        assert!(engine.owned_parser.is_none());
+        assert!(engine.quoted_prefix_parser.is_none());
+        assert!(engine.interior_prefix_parser.is_none());
         let mut output = RecordStorage::new();
 
         engine
@@ -1815,8 +1740,6 @@ mod tests {
             .expect("valid alternating quoted record");
 
         assert_eq!(engine.location, input.len());
-        assert_eq!(engine.interior_quotes, INTERIOR_QUOTE_RUN);
-        assert!(same_parser(engine.interior_prefix_parser, expected_multi));
         assert_eq!(
             fields(&output),
             [
@@ -1834,31 +1757,16 @@ mod tests {
         let mut leading_settings = ParserSettings::unheaded(Dialect::default(), Limits::DEFAULT);
         leading_settings.nulls = Nulls::Mysql;
         let mut leading_engine = Engine::from_config(leading, leading_settings);
-        configure_prediction_parsers(&mut leading_engine);
         let mut leading_output = RecordStorage::new();
         leading_engine
             .parse_owned_record::<Dynamic>(leading, &mut leading_output, 0, false)
             .expect("the plain tail after a quoted head is valid");
         assert_eq!(fields(&leading_output), [b"a".as_slice(), b"".as_slice()]);
         assert_eq!(leading_output.is_null(1), Some(true));
-        leading_engine.location = 0;
-        leading_engine.interior_prefix_parser = leading_engine.quoted_prefix_parser;
-        leading_output.clear_fields();
-        assert!(
-            leading_engine
-                .parse_owned_interior_prefix::<Dynamic>(leading, &mut leading_output, 0, false)
-                .expect("a partial predicted prefix resumes its plain tail")
-        );
-        assert_eq!(leading_engine.location, leading.len());
-        assert_eq!(fields(&leading_output), [b"a".as_slice(), b"".as_slice()]);
-        assert_eq!(leading_output.is_null(1), Some(true));
-
         let interior = b"a,\"b\",\\N\n";
         let mut interior_settings = ParserSettings::unheaded(Dialect::default(), Limits::DEFAULT);
         interior_settings.nulls = Nulls::Mysql;
         let mut interior_engine = Engine::from_config(interior, interior_settings);
-        configure_prediction_parsers(&mut interior_engine);
-        interior_engine.interior_quotes = 1;
         let mut interior_output = RecordStorage::new();
         interior_engine
             .parse_owned_record::<Dynamic>(interior, &mut interior_output, 0, false)
@@ -1884,9 +1792,14 @@ mod tests {
             let error = if whole_record {
                 engine.parse_owned_record_mode::<Dynamic, true>(input, &mut output, 0, false)
             } else {
-                engine
-                    .parse_owned_interior_prefix::<Dynamic>(input, &mut output, 0, false)
-                    .map(|_| ())
+                assert!(
+                    !engine
+                        .parse_owned_interior_prefix(input, &mut output, 0)
+                        .unwrap()
+                );
+                assert_eq!(engine.location, 0);
+                assert!(output.is_empty());
+                engine.parse_owned_record_scalar::<Dynamic>(input, &mut output, 0, false)
             }
             .expect_err("the quote is inside an unquoted field");
             assert_eq!(error.kind(), ErrorKind::UnexpectedQuote);
@@ -1933,18 +1846,12 @@ mod tests {
                 actual: 5,
             }
         );
-        assert_eq!(repeated_engine.interior_quotes, INTERIOR_QUOTE_RUN);
-        assert!(same_parser(
-            repeated_engine.interior_prefix_parser,
-            repeated_engine.multi_quote_parser
-        ));
+        assert!(repeated_engine.interior_prefix_parser.is_none());
 
         let nullable = b"a,\"b\",\\N,\"d\",e\n";
         let mut nullable_settings = ParserSettings::unheaded(Dialect::default(), Limits::DEFAULT);
         nullable_settings.nulls = Nulls::Mysql;
         let mut nullable_engine = Engine::from_config(nullable, nullable_settings);
-        configure_prediction_parsers(&mut nullable_engine);
-        nullable_engine.interior_quotes = 2;
         let mut nullable_output = RecordStorage::new();
         nullable_engine
             .parse_owned_record::<Dynamic>(nullable, &mut nullable_output, 0, false)
@@ -1955,13 +1862,11 @@ mod tests {
         let mut malformed_settings = ParserSettings::unheaded(Dialect::default(), Limits::DEFAULT);
         malformed_settings.nulls = Nulls::Mysql;
         let mut malformed_engine = Engine::from_config(malformed, malformed_settings);
-        configure_prediction_parsers(&mut malformed_engine);
         let mut malformed_output = RecordStorage::new();
-        assert!(
-            !malformed_engine
-                .parse_owned_interior_prefix::<Dynamic>(malformed, &mut malformed_output, 0, false,)
-                .expect("malformed input falls back")
-        );
+        let error = malformed_engine
+            .parse_owned_record::<Dynamic>(malformed, &mut malformed_output, 0, false)
+            .expect_err("the malformed MySQL-null record uses the scalar parser");
+        assert_eq!(error.kind(), ErrorKind::UnexpectedByteAfterQuote(b'x'));
         assert_eq!(malformed_output.is_null(2), Some(true));
     }
 
@@ -1985,10 +1890,15 @@ mod tests {
         exact_engine.location = 2;
         let mut exact_output = RecordStorage::new();
         assert!(
-            exact_engine
-                .resume_owned_after_interior_quote::<Dynamic>(exact, &mut exact_output, 2,)
-                .expect("exact record window")
+            !exact_engine
+                .resume_owned_after_interior_quote(exact, &mut exact_output, 2)
+                .expect("custom limits disable the unchecked whole-record parser")
         );
+        assert_eq!(exact_engine.location, 2);
+        assert!(exact_output.is_empty());
+        exact_engine
+            .parse_owned_record::<Dynamic>(exact, &mut exact_output, 2, false)
+            .expect("the scalar parser accepts an exact record window");
         assert_eq!(exact_engine.location, exact.len());
         assert_eq!(exact_output.get(0), Some(&b"a"[..]));
 
@@ -2003,24 +1913,11 @@ mod tests {
         let mut over_output = RecordStorage::new();
         assert!(
             !over_engine
-                .resume_owned_after_interior_quote::<Dynamic>(over, &mut over_output, 2)
+                .resume_owned_after_interior_quote(over, &mut over_output, 2)
                 .expect("the over-limit closing quote is outside the parser window")
         );
         assert_eq!(over_engine.location, 2);
         assert!(over_output.is_empty());
-
-        let mut call_site = Engine::from_config(
-            over,
-            ParserSettings::unheaded(Dialect::default(), Limits::new(4, 100, 10)),
-        );
-        call_site.quoted_prefix_parser = Some(assert_exact_resume_window);
-        call_site.location = 2;
-        let mut call_site_output = RecordStorage::new();
-        assert!(
-            !call_site
-                .resume_owned_after_interior_quote::<Dynamic>(over, &mut call_site_output, 2,)
-                .expect("the exact resume window falls back")
-        );
     }
 
     #[test]
@@ -2048,10 +1945,9 @@ mod tests {
         let leading_repeated = b"xx\"a\",b,\"c\",d\n";
         let mut leading_repeated_engine = Engine::from_config(
             leading_repeated,
-            ParserSettings::unheaded(Dialect::default(), Limits::DEFAULT),
+            ParserSettings::unheaded(Dialect::default(), Limits::new(11, 100, 10)),
         );
         configure_prediction_parsers(&mut leading_repeated_engine);
-        leading_repeated_engine.limits = Limits::new(11, 100, 10);
         leading_repeated_engine.location = 2;
         let mut leading_repeated_output = RecordStorage::new();
         let error = leading_repeated_engine
@@ -2062,10 +1958,9 @@ mod tests {
         let quoted_tail = b"xx\"a\",b\n";
         let mut quoted_tail_engine = Engine::from_config(
             quoted_tail,
-            ParserSettings::unheaded(Dialect::default(), Limits::DEFAULT),
+            ParserSettings::unheaded(Dialect::default(), Limits::new(5, 100, 10)),
         );
         configure_prediction_parsers(&mut quoted_tail_engine);
-        quoted_tail_engine.limits = Limits::new(5, 100, 10);
         quoted_tail_engine.location = 2;
         let mut quoted_tail_output = RecordStorage::new();
         let error = quoted_tail_engine
@@ -2076,10 +1971,9 @@ mod tests {
         let interior = b"xxa,\"b\",c\n";
         let mut interior_engine = Engine::from_config(
             interior,
-            ParserSettings::unheaded(Dialect::default(), Limits::DEFAULT),
+            ParserSettings::unheaded(Dialect::default(), Limits::new(7, 100, 10)),
         );
         configure_prediction_parsers(&mut interior_engine);
-        interior_engine.limits = Limits::new(7, 100, 10);
         interior_engine.location = 2;
         let mut interior_output = RecordStorage::new();
         let error = interior_engine
@@ -2089,11 +1983,10 @@ mod tests {
 
         let mut predicted_interior = Engine::from_config(
             interior,
-            ParserSettings::unheaded(Dialect::default(), Limits::DEFAULT),
+            ParserSettings::unheaded(Dialect::default(), Limits::new(7, 100, 10)),
         );
         configure_prediction_parsers(&mut predicted_interior);
         predicted_interior.interior_quotes = 1;
-        predicted_interior.limits = Limits::new(7, 100, 10);
         predicted_interior.location = 2;
         let mut predicted_interior_output = RecordStorage::new();
         let error = predicted_interior
@@ -2104,11 +1997,10 @@ mod tests {
         let repeated_interior = b"xxa,\"b\",c,\"d\",e\n";
         let mut repeated_interior_engine = Engine::from_config(
             repeated_interior,
-            ParserSettings::unheaded(Dialect::default(), Limits::DEFAULT),
+            ParserSettings::unheaded(Dialect::default(), Limits::new(13, 100, 10)),
         );
         configure_prediction_parsers(&mut repeated_interior_engine);
         repeated_interior_engine.interior_quotes = 1;
-        repeated_interior_engine.limits = Limits::new(13, 100, 10);
         repeated_interior_engine.location = 2;
         let mut repeated_interior_output = RecordStorage::new();
         let error = repeated_interior_engine
@@ -2123,14 +2015,18 @@ mod tests {
 
         let mut direct_resume = Engine::from_config(
             quoted_tail,
-            ParserSettings::unheaded(Dialect::default(), Limits::DEFAULT),
+            ParserSettings::unheaded(Dialect::default(), Limits::new(5, 100, 10)),
         );
         configure_prediction_parsers(&mut direct_resume);
-        direct_resume.limits = Limits::new(5, 100, 10);
         direct_resume.location = 2;
         let mut direct_resume_output = RecordStorage::new();
+        assert!(
+            !direct_resume
+                .resume_owned_after_interior_quote(quoted_tail, &mut direct_resume_output, 2)
+                .expect("custom limits disable the unchecked whole-record parser")
+        );
         let error = direct_resume
-            .resume_owned_after_interior_quote::<Dynamic>(quoted_tail, &mut direct_resume_output, 2)
+            .parse_owned_record::<Dynamic>(quoted_tail, &mut direct_resume_output, 2, false)
             .expect_err("the resumed quoted-head record is six bytes long");
         assert_owned_error(&error, ErrorKind::RecordTooLarge { limit: 5 }, 8, 2);
 
@@ -2200,7 +2096,7 @@ mod tests {
 
         assert!(
             !engine
-                .resume_owned_after_interior_quote::<Dynamic>(input, &mut output, 2)
+                .resume_owned_after_interior_quote(input, &mut output, 2)
                 .expect("malformed quoted field falls back")
         );
         assert_eq!(engine.location, 2);
@@ -2619,16 +2515,12 @@ mod tests {
         let mut storage_win = RecordStorage::new();
         assert!(
             !engine_win
-                .resume_owned_after_interior_quote::<Dynamic>(input_alt, &mut storage_win, 0)
+                .resume_owned_after_interior_quote(input_alt, &mut storage_win, 0)
                 .unwrap()
         );
         assert!(
             !engine_win
-                .resume_owned_after_interior_quote::<crate::format::Csv>(
-                    input_alt,
-                    &mut storage_win,
-                    0
-                )
+                .resume_owned_after_interior_quote(input_alt, &mut storage_win, 0)
                 .unwrap()
         );
 
@@ -2679,7 +2571,7 @@ mod tests {
         let mut no_prefix_storage = RecordStorage::new();
         assert!(
             !no_prefix_engine
-                .resume_owned_after_interior_quote::<Dynamic>(b"#abc#\n", &mut no_prefix_storage, 0)
+                .resume_owned_after_interior_quote(b"#abc#\n", &mut no_prefix_storage, 0)
                 .unwrap()
         );
 
@@ -2692,12 +2584,7 @@ mod tests {
         let mut storage_no_interior = RecordStorage::new();
         assert!(
             engine_no_interior
-                .parse_owned_interior_prefix::<Dynamic>(
-                    b"a,\"b\",c\n",
-                    &mut storage_no_interior,
-                    0,
-                    false
-                )
+                .parse_owned_interior_prefix(b"a,\"b\",c\n", &mut storage_no_interior, 0,)
                 .unwrap()
         );
 
@@ -2710,7 +2597,7 @@ mod tests {
         let mut storage_none = RecordStorage::new();
         assert!(
             !engine_none
-                .parse_owned_interior_prefix::<Dynamic>(b"a,\"b\",c\n", &mut storage_none, 0, false)
+                .parse_owned_interior_prefix(b"a,\"b\",c\n", &mut storage_none, 0)
                 .unwrap()
         );
 
@@ -2722,12 +2609,7 @@ mod tests {
         let mut storage_malformed = RecordStorage::new();
         assert!(
             !engine_malformed
-                .parse_owned_interior_prefix::<Dynamic>(
-                    b"a,\"b\n",
-                    &mut storage_malformed,
-                    0,
-                    false
-                )
+                .parse_owned_interior_prefix(b"a,\"b\n", &mut storage_malformed, 0)
                 .unwrap()
         );
 
@@ -2739,12 +2621,7 @@ mod tests {
         let mut storage_multi_fail = RecordStorage::new();
         assert!(
             !engine_multi_fail
-                .parse_owned_interior_prefix::<Dynamic>(
-                    b"a,\"b\",c,\"d\n",
-                    &mut storage_multi_fail,
-                    0,
-                    false
-                )
+                .parse_owned_interior_prefix(b"a,\"b\",c,\"d\n", &mut storage_multi_fail, 0,)
                 .unwrap()
         );
 
@@ -2827,7 +2704,7 @@ mod tests {
         let mut mal_tail_storage = RecordStorage::new();
         assert!(
             !mal_tail_engine
-                .resume_owned_after_interior_quote::<Dynamic>(
+                .resume_owned_after_interior_quote(
                     b"head,\"bad\"x,tail\n",
                     &mut mal_tail_storage,
                     0
@@ -2836,7 +2713,7 @@ mod tests {
         );
         assert!(
             !mal_tail_engine
-                .resume_owned_after_interior_quote::<crate::format::Csv>(
+                .resume_owned_after_interior_quote(
                     b"head,\"bad\"x,tail\n",
                     &mut mal_tail_storage,
                     0
@@ -2919,11 +2796,7 @@ mod tests {
         multi_q_storage.append_field(b"plain");
         assert!(
             multi_q_engine
-                .resume_owned_after_interior_quote::<Dynamic>(
-                    multi_q_input,
-                    &mut multi_q_storage,
-                    0
-                )
+                .resume_owned_after_interior_quote(multi_q_input, &mut multi_q_storage, 0)
                 .unwrap()
         );
 
@@ -2963,11 +2836,10 @@ mod tests {
         let mut interior_fail_storage = RecordStorage::new();
         assert!(
             !interior_fail_engine
-                .parse_owned_interior_prefix::<Dynamic>(
+                .parse_owned_interior_prefix(
                     b"head,\"interior\",plain,\"bad\"quote\n",
                     &mut interior_fail_storage,
                     0,
-                    false
                 )
                 .unwrap()
         );

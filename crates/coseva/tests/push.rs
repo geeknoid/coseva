@@ -89,6 +89,100 @@ fn unheaded_push() -> ByteReader {
 }
 
 #[test]
+fn seeking_discards_partial_input_but_keeps_headers_and_absolute_positions() {
+    let mut reader = ByteReader::with_options(
+        FormatOptions::CSV,
+        ParseOptions::new()
+            .headers(Headers::FirstRecord)
+            .field_count(FieldCount::MatchFirst),
+    )
+    .expect("reader");
+    assert_eq!(
+        push_chunk(&mut reader, b"name,value\nfirst,row\n")
+            .expect("first row")
+            .len(),
+        1
+    );
+    let boundary = reader.location();
+    assert_eq!(boundary.byte, 21);
+    assert_eq!(boundary.line, 3);
+    assert_eq!(
+        push_chunk(&mut reader, b"old,\"partial").expect("buffer tail"),
+        Vec::<ByteRecord>::new()
+    );
+    assert_eq!(reader.seek_to(boundary).expect("seek"), boundary.byte);
+    assert_eq!(reader.header_index("value"), Some(1));
+    let rows = push_chunk(&mut reader, b"next,row\n").expect("row after seek");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].iter().collect::<Vec<_>>(),
+        [b"next".as_slice(), b"row"]
+    );
+    assert_eq!(rows[0].byte_range(), 21..30);
+    assert_eq!(rows[0].index(), boundary.record);
+}
+
+#[test]
+fn invalid_push_seek_preserves_the_pending_record() {
+    let mut reader = unheaded_push();
+    assert_eq!(
+        push_chunk(&mut reader, b"left,").expect("partial"),
+        Vec::<ByteRecord>::new()
+    );
+    let mut invalid = reader.location();
+    invalid.field = 1;
+    let error = reader
+        .seek_to(invalid)
+        .expect_err("seek must start at a record boundary");
+    assert_eq!(error.kind(), ErrorKind::Configuration);
+    let rows = push_chunk(&mut reader, b"right\n").expect("complete original record");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].iter().collect::<Vec<_>>(),
+        [b"left".as_slice(), b"right"]
+    );
+    assert_eq!(rows[0].byte_range(), 0..11);
+}
+
+#[test]
+fn seeking_with_a_forgotten_push_operation_cancels_until_reset() {
+    let mut reader = unheaded_push();
+    let start = reader.location();
+    std::mem::forget(reader.push(b"unread,row\n").expect("operation"));
+    let error = reader.seek_to(start).expect_err("undrained operation");
+    assert_eq!(error.kind(), ErrorKind::Cancelled);
+    assert_eq!(
+        reader.failure().map(Error::kind),
+        Some(ErrorKind::Cancelled)
+    );
+    reader.reset();
+    assert_eq!(reader.seek_to(start).expect("seek after reset"), 0);
+    let rows = push_chunk(&mut reader, b"fresh,row\n").expect("reader reused");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get(0), Some(b"fresh".as_slice()));
+    assert_eq!(rows[0].byte_range(), 0..10);
+    assert_eq!(rows[0].index(), 0);
+}
+
+#[test]
+fn seeking_after_a_parse_failure_reopens_the_push_stream() {
+    let mut reader = unheaded_push();
+    let start = reader.location();
+    assert_eq!(
+        push_chunk(&mut reader, b"bad\"quote\n")
+            .expect_err("malformed field")
+            .kind(),
+        ErrorKind::UnexpectedQuote,
+    );
+    assert_eq!(reader.seek_to(start).expect("clear latched failure"), 0);
+    assert!(reader.failure().is_none());
+    let rows = push_chunk(&mut reader, b"valid,row\n").expect("valid replay");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get(0), Some(b"valid".as_slice()));
+    assert_eq!(rows[0].index(), 0);
+}
+
+#[test]
 fn push_parser_handles_every_split_point() -> Result<(), Box<dyn StdError>> {
     let input = b"a,\"b\nc\"\nd,\"e\"\"f\"";
     for split in 0..=input.len() {
@@ -232,11 +326,13 @@ fn named_filters_resolve_split_headers_with_bom_and_comments() -> Result<(), Box
 #[test]
 fn text_reads_settle_retained_headers_and_rebase_materialization_errors()
 -> Result<(), Box<dyn StdError>> {
-    for prefix in [
-        b"name,value\nold,".as_slice(),
-        b"name,value\n\xFF,".as_slice(),
+    for (prefix, suffix) in [
+        (b"name,value\nold,".as_slice(), b"1\nnew,2\n".as_slice()),
+        (
+            b"name,value\n\"".as_slice(),
+            b"\xFF\",1\nnew,2\n".as_slice(),
+        ),
     ] {
-        let suffix = b"1\nnew,2\n";
         let input = [prefix, suffix].concat();
         let mut reference =
             SliceReader::with_options(&input, FormatOptions::CSV, ParseOptions::new())?;

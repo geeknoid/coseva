@@ -2,7 +2,25 @@
 
 use super::*;
 
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[cfg(test)]
+mod remediation_tests;
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[cfg(test)]
+mod survivor_tests;
+
+#[cfg(test)]
+std::thread_local! {
+    static PARSER_SELECTIONS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    static OWNED_DISPATCHES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
 impl Engine {
+    #[cfg(all(test, feature = "index"))]
+    pub(crate) fn parser_selection_count() -> usize {
+        PARSER_SELECTIONS.get()
+    }
+
     /// Create engine state for `options`, specializing the owned-record
     /// parser for the window when the configuration allows it.
     pub(crate) fn from_config(input: &[u8], options: ParserSettings) -> Self {
@@ -94,7 +112,7 @@ impl Engine {
             owned_quoted_clmul: coseva_unsafe::record::owned_quoted_clmul_token(),
             borrowed_fast_nulls: false,
             windowed: false,
-            plain_mask_cache: PlainMaskCache::with_watch(0, false),
+            plain_mask_cache: PlainMaskCache::default(),
             kernel_delimiter: None,
             plain_delimiter: Some(b','),
             record_pass: false,
@@ -131,24 +149,33 @@ impl Engine {
     pub(crate) fn from_config_windowed(input: &[u8], options: ParserSettings) -> Self {
         let mut engine = Self::from_config_checking(input, options, true);
         engine.windowed = true;
+        // #[gamma::skip(stmt.delete_call, reason = "the existing parsers already check field limits; windowed wrappers only omit impossible checks for small buffers")]
         engine.use_windowed_default_parsers();
         engine
     }
 
     /// Give the default dialect the parsers that check field limits once the
     /// window is wide enough to hold an oversized field.
+    // #[gamma::skip(fn_value.unit, reason = "the existing CSV parsers already check field limits; these wrappers only avoid impossible checks when the complete buffer fits the limit")]
     fn use_windowed_default_parsers(&mut self) {
+        // #[gamma::skip(cond.always_false, reason = "declining this optimization leaves the equivalent checked CSV parsers selected by from_config_checking or reset_from_config")]
         if self.dialect == Dialect::CSV && self.owned_parser.is_some() {
+            // #[gamma::skip(stmt.delete_assign, reason = "the existing checked CSV parser is equivalent to the wrapper, which only skips impossible field-limit checks")]
             self.owned_parser = Some(try_parse_default_record_windowed);
+            // #[gamma::skip(stmt.delete_assign, reason = "the existing checked quoted CSV parser differs only in redundant field-limit checks for small buffers")]
             self.quoted_prefix_parser = Some(try_parse_default_quoted_record_structural_windowed);
+            // #[gamma::skip(stmt.delete_assign, reason = "the existing checked quoted CSV handoff differs only in redundant field-limit checks for small buffers")]
             self.interior_handoff_parser =
                 Some(try_parse_default_quoted_record_structural_windowed);
+            // #[gamma::skip(stmt.delete_assign, reason = "the existing checked multi-quote CSV parser differs only in redundant field-limit checks for small buffers")]
             self.multi_quote_parser = Some(try_parse_default_quoted_record_structural_windowed);
         }
     }
 
     /// Select every specialized parser a configuration allows.
     fn select_parsers(&mut self, options: &ParserSettings, check_field_limit: bool) {
+        #[cfg(test)]
+        PARSER_SELECTIONS.update(|count| count + 1);
         if options.dialect == Dialect::CSV
             && options.limits == Limits::DEFAULT
             && options.field_count == FieldCount::Flexible
@@ -180,7 +207,6 @@ impl Engine {
         self.batched_plain_unchecked =
             options.dialect.escape.unquoted_byte().is_none() && options.limits == Limits::DEFAULT;
         self.general_plain_fast = plain_kernel(options)
-            && self.batched_plain
             && options.dialect.comment.is_none()
             && options.blank_records != BlankRecords::Skip
             && matches!(options.dialect.delimiter, b',' | b'\t' | b';' | b'|');
@@ -207,29 +233,6 @@ impl Engine {
                 options.dialect,
                 Dialect::CSV | Dialect::TSV | Dialect::SEMICOLON | Dialect::PIPE
             );
-        let eligible = base_eligible && options.nulls == Nulls::None;
-        if !eligible {
-            self.owned_parser = None;
-            self.quoted_prefix_parser = None;
-            self.interior_prefix_parser = None;
-            self.multi_quote_parser = None;
-            self.interior_handoff_parser = None;
-            return;
-        }
-        if options.dialect == Dialect::CSV {
-            if check_field_limit {
-                self.owned_parser = Some(try_parse_default_record::<true>);
-                self.quoted_prefix_parser = Some(try_parse_default_quoted_record::<true>);
-                self.multi_quote_parser = Some(try_parse_default_quoted_record::<true>);
-            } else {
-                self.owned_parser = Some(try_parse_default_record::<false>);
-                self.quoted_prefix_parser = Some(try_parse_default_quoted_record::<false>);
-                self.multi_quote_parser = Some(try_parse_default_quoted_record::<false>);
-            }
-            self.interior_prefix_parser = None;
-            self.interior_handoff_parser = self.multi_quote_parser;
-            return;
-        }
         self.owned_parser = Self::owned_parser_for(options, check_field_limit);
         let owned = self.owned_parser.is_some();
         self.quoted_prefix_parser =
@@ -244,6 +247,8 @@ impl Engine {
         options: &ParserSettings,
         check_field_limit: bool,
     ) -> Option<SliceOwnedParser> {
+        #[cfg(test)]
+        OWNED_DISPATCHES.update(|count| count + 1);
         let eligible = options.limits == Limits::DEFAULT
             && options.field_count == FieldCount::Flexible
             && options.trim == Whitespace::NONE
@@ -349,7 +354,6 @@ impl Engine {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         let _ = coseva_unsafe::search::x86_features();
         let general_parsing = needs_general_parsing(options.dialect, options.trim);
-        let plain_kernel = plain_kernel(&options);
         let format_kind = FormatKind::of(&options);
         let location =
             usize::from(options.bom == ReadBom::Detect && input.starts_with(b"\xEF\xBB\xBF")) * 3;
@@ -359,11 +363,10 @@ impl Engine {
             Headers::FirstRecord => (true, None, false),
             Headers::Provided(record) => (false, Some(record), true),
         };
-        let expected_fields = if options.field_count == FieldCount::MatchFirst {
-            header_record.as_ref().map(ByteRecord::len)
-        } else {
-            None
-        };
+        let expected_fields = header_record
+            .as_ref()
+            .filter(|_| options.field_count == FieldCount::MatchFirst)
+            .map(ByteRecord::len);
         let mut reader = Self {
             location,
             line_base: 1,
@@ -394,23 +397,30 @@ impl Engine {
             skip_initial_space: options.skip_initial_space,
             nulls: options.nulls,
             general_parsing,
-            plain_kernel,
-            batched_plain: false,
-            batched_plain_unchecked: false,
-            general_plain_fast: false,
-            positioned_owned_fast: false,
+            plain_kernel: plain_kernel(&options),
+            batched_plain:
+            // #[gamma::skip(literal.bool_flip, reason = "select_parsers overwrites this flag on every path before the constructed engine escapes")]
+            false,
+            batched_plain_unchecked:
+            // #[gamma::skip(literal.bool_flip, reason = "select_parsers overwrites this flag on every path before the constructed engine escapes")]
+            false,
+            general_plain_fast:
+            // #[gamma::skip(literal.bool_flip, reason = "select_parsers overwrites this flag on every path before the constructed engine escapes")]
+            false,
+            positioned_owned_fast:
+            // #[gamma::skip(literal.bool_flip, reason = "select_parsers overwrites this flag on every path before the constructed engine escapes")]
+            false,
             #[cfg(target_arch = "x86_64")]
             owned_quoted_clmul: if options.dialect.escape == Escape::DoubleQuote {
                 coseva_unsafe::record::owned_quoted_clmul_token()
             } else {
                 None
             },
-            borrowed_fast_nulls: false,
+            borrowed_fast_nulls:
+            // #[gamma::skip(literal.bool_flip, reason = "select_parsers overwrites this flag on every path before the constructed engine escapes")]
+            false,
             windowed: false,
-            plain_mask_cache: PlainMaskCache::with_watch(
-                Self::plain_mask_watch_byte(&options),
-                matches!(options.nulls, Nulls::PostgresCsv),
-            ),
+            plain_mask_cache: Self::configured_plain_mask_cache(&options),
             kernel_delimiter: kernel_delimiter(options.dialect),
             plain_delimiter: plain_delimiter(options.dialect),
             record_pass: needs_record_pass(options.dialect, options.nulls),
@@ -447,6 +457,20 @@ impl Engine {
         reader
     }
 
+    #[cfg(target_arch = "x86_64")]
+    fn configured_plain_mask_cache(options: &ParserSettings) -> PlainMaskCache {
+        PlainMaskCache::with_watch(
+            Self::plain_mask_watch_byte(options),
+            matches!(options.nulls, Nulls::PostgresCsv),
+        )
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    fn configured_plain_mask_cache(_: &ParserSettings) -> PlainMaskCache {
+        PlainMaskCache::default()
+    }
+
+    #[cfg(any(target_arch = "x86_64", test))]
     const fn plain_mask_watch_byte(options: &ParserSettings) -> u8 {
         if let Some(escape) = options.dialect.escape.unquoted_byte() {
             escape

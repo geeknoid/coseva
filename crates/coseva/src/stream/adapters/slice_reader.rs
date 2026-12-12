@@ -14,6 +14,12 @@ use crate::format::{CsvFormat, Dynamic, StaticFormat, validated};
 use crate::line::{Line, LineSource};
 use core::marker::PhantomData;
 
+#[cfg(test)]
+std::thread_local! {
+    static SLOW_LINE_CALLS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    static SEEK_REPOSITIONS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
 /// CSV reader for input held in memory.
 ///
 /// If the whole document is in a `&[u8]` or `&str`, use `SliceReader`. Fields
@@ -289,6 +295,8 @@ impl<'input, F: CsvFormat> SliceReader<'input, F> {
     #[cold]
     #[inline(never)]
     fn next_line_slow(&mut self) -> Result<Option<Line<'_, F>>, Error> {
+        #[cfg(test)]
+        SLOW_LINE_CALLS.update(|count| count + 1);
         self.next_line_view(None)
     }
 
@@ -378,6 +386,8 @@ impl<'input, F: CsvFormat> SliceReader<'input, F> {
         }
         self.core
             .seek_to(location.byte, location.line, location.record);
+        #[cfg(test)]
+        SEEK_REPOSITIONS.update(|count| count + 1);
         self.failure = None;
         if self.core.rediscover_headers_from(location.byte) {
             self.core
@@ -430,5 +440,79 @@ impl<F: CsvFormat> LineSource for SliceReader<'_, F> {
         S: DecodeSink<'record>,
     {
         self.decode_with_mapping(mapping, sink)
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+#[path = "slice_reader_tests.rs"]
+mod remediation_tests;
+
+#[cfg(all(test, feature = "index"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indexed_readers_honor_custom_quotes_comments_and_null_markers() {
+        let cases = [
+            (
+                FormatOptions::CSV.quote(b'\''),
+                b"'a,b',c\n".as_slice(),
+                b"a,b".as_slice(),
+            ),
+            (
+                FormatOptions::CSV.comment(Some(b'#')),
+                b"#ignored\nkept,c\n".as_slice(),
+                b"kept".as_slice(),
+            ),
+            (
+                FormatOptions::CSV.escape(Escape::Backslash(b'\\')),
+                b"\"a\\\"b\",c\n".as_slice(),
+                b"a\"b".as_slice(),
+            ),
+        ];
+        for (format, input, expected) in cases {
+            let mut reader = SliceReader::<Dynamic>::build_at_indexed(
+                input,
+                format,
+                Limits::default(),
+                Location::START,
+            )
+            .expect("valid indexed format");
+            let mut line = reader.next_line().expect("next record").expect("record");
+            let record = line.record().expect("fields");
+            assert_eq!(record.get(0), Some(expected));
+            assert_eq!(record.get(1), Some(b"c".as_slice()));
+        }
+        let mut reader = SliceReader::<Dynamic>::build_at_indexed(
+            b"\\N,value\n",
+            FormatOptions::CSV.nulls(Nulls::Mysql),
+            Limits::default(),
+            Location::START,
+        )
+        .expect("NULL-aware indexed reader");
+        let mut line = reader.next_line().expect("next record").expect("record");
+        let record = line.record().expect("fields");
+        assert_eq!(record.is_null(0), Some(true));
+        assert_eq!(record.get(1), Some(b"value".as_slice()));
+    }
+
+    #[test]
+    fn indexed_readers_reject_non_boundary_locations_instead_of_using_fast_construction() {
+        let error = SliceReader::<Dynamic>::build_at_indexed(
+            b"value\n",
+            FormatOptions::CSV,
+            Limits::default(),
+            Location {
+                field: 1,
+                ..Location::START
+            },
+        )
+        .expect_err("a field position is not a record boundary");
+        assert_eq!(error.kind(), ErrorKind::Configuration);
+        assert_eq!(
+            error.to_string(),
+            "CSV seek positions must identify a record boundary with field 0"
+        );
     }
 }

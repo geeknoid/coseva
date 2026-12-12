@@ -229,3 +229,19 @@ impl Default for ParseOptions {
         Self::new()
     }
 }
+
+#[cfg(all(test, feature = "test-util"))]
+mod mutation_tests {
+    use super::*;
+
+    #[test]
+    fn general_parser_override_survives_settings_validation_in_both_directions() {
+        for force in [false, true] {
+            let settings = ParseOptions::new()
+                .force_general_parser(force)
+                .into_settings(FormatOptions::CSV)
+                .expect("valid configuration");
+            assert_eq!(settings.force_general_parser, force);
+        }
+    }
+}

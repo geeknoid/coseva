@@ -249,6 +249,7 @@ fn drain_chunks<F: CsvFormat>(
     collected: &mut BytesBuf,
 ) -> Result<(), Error> {
     for chunk in chunks {
+        // #[gamma::skip(try.propagate_to_unwrap, reason = "WriterChunks::next yields only Some(Ok(chunk)) or None; an Err item cannot reach this site")]
         collected.put_bytes(chunk?);
     }
     Ok(())
@@ -300,3 +301,7 @@ impl<F: CsvFormat> PendingBytesRecord<'_, '_, F> {
         drain_chunks(chunks, self.collected)
     }
 }
+
+#[cfg(all(test, feature = "std"))]
+#[path = "bytes_writer_tests.rs"]
+mod remediation_tests;

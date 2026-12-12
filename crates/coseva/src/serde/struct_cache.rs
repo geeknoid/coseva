@@ -6,6 +6,12 @@ use coseva_unsafe::storage::Utf8RecordStorage;
 
 use crate::byte_record::ByteRecord;
 
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static IGNORED_COLUMN_WRITES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    pub(super) static LEARNED_COLUMN_WRITES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
 /// Identity of a `&'static` value, held as an address and length pair.
 ///
 /// The cache only ever asks whether the current key is the same static as the
@@ -227,7 +233,9 @@ pub(super) fn next_wanted_column(
     column: usize,
     columns: usize,
 ) -> usize {
-    if column >= columns {
+    if
+    // #[gamma::skip(relational.ge_to_gt, tag = "equivalent", reason = "at equality the remaining pure scans return columns too; no bitset or cache state is mutated and no allocation occurs")]
+    column >= columns {
         return column;
     }
     let mut column = column;
@@ -236,12 +244,17 @@ pub(super) fn next_wanted_column(
         // ignored here and are settled by the wide words below.
         let wanted = !mask >> column;
         if wanted != 0 {
-            return (column + wanted.trailing_zeros() as usize).min(columns);
+            return (column + wanted.trailing_zeros() as usize).min(
+                // #[gamma::skip(expr.increment, tag = "equivalent", reason = "learned masks only mark actual header columns; unused bits are zero, so the first wanted bit is no later than columns and increasing this clamp bound has no effect")]
+                columns,
+            );
         }
         column = MAX_LEARNED_COLUMNS;
     }
     // gamma::skip(cond.negate, reason = "mutation causes non-termination or unbounded resource use")
-    while column < columns {
+    while
+    // #[gamma::skip(relational.lt_to_le, tag = "equivalent", reason = "at equality the extra pure word inspection returns columns or advances once and exits returning columns; no bitset or cache state is mutated and no allocation occurs")]
+    column < columns {
         let offset = column - MAX_LEARNED_COLUMNS;
         let bit = offset % MAX_LEARNED_COLUMNS;
         let Some(word) = words.get(offset / MAX_LEARNED_COLUMNS) else {
@@ -249,9 +262,13 @@ pub(super) fn next_wanted_column(
         };
         let wanted = !word.load(Relaxed) >> bit;
         if wanted != 0 {
-            return (column + wanted.trailing_zeros() as usize).min(columns);
+            return (column + wanted.trailing_zeros() as usize).min(
+                // #[gamma::skip(expr.increment, tag = "equivalent", reason = "learned wide masks only mark actual header columns; unused bits are zero, so the first wanted bit is no later than columns and increasing this clamp bound has no effect")]
+                columns,
+            );
         }
         // gamma::skip(stmt.delete_assign, arith.sub_to_add, reason = "mutation causes non-termination or unbounded resource use")
+        // #[gamma::skip(stmt.delete_assign, reason = "interrupted campaign: timeout or out of memory")]
         column += MAX_LEARNED_COLUMNS - bit;
     }
     columns
@@ -283,8 +300,7 @@ impl StructCache {
         };
 
         let storage = headers.storage();
-        if self.columns == storage.len() && self.invalid.is_none() && self.names.fields_eq(storage)
-        {
+        if self.invalid.is_none() && self.names.fields_eq(storage) {
             return;
         }
 
@@ -358,7 +374,9 @@ impl StructCache {
         let same = self.key_target.holds_str(target)
             & self.key_name.holds_str(name)
             & (self.key_visit_map.load(Relaxed) == visit_map);
-        if same && self.learned.load(Relaxed) && self.invalid.is_none() {
+        if
+        // #[gamma::skip(cond.always_false, tag = "equivalent", reason = "when this predicate holds, begin_struct_slow receives same=true, skips identity updates, observes the same learned/valid state and returns true before any state writes or allocations")]
+        same && self.learned.load(Relaxed) && self.invalid.is_none() {
             return true;
         }
         self.begin_struct_slow(same, target, name, visit_map)
@@ -396,11 +414,15 @@ impl StructCache {
 
     pub(super) fn note_ignored(&self, column: usize) {
         if column < MAX_LEARNED_COLUMNS {
+            #[cfg(test)]
+            IGNORED_COLUMN_WRITES.with(|count| count.set(count.get() + 1));
             self.observing
                 .store(self.observing.load(Relaxed) | (1 << column), Relaxed);
         } else if let Some(wide) = &self.wide {
             let (word, bit) = wide_position(column);
             if let Some(word) = wide.observing.get(word) {
+                #[cfg(test)]
+                IGNORED_COLUMN_WRITES.with(|count| count.set(count.get() + 1));
                 word.store(word.load(Relaxed) | bit, Relaxed);
             }
         }
@@ -432,6 +454,8 @@ impl StructCache {
     #[inline(never)]
     fn commit_slow(&self) {
         self.active.store(false, Relaxed);
+        #[cfg(test)]
+        LEARNED_COLUMN_WRITES.with(|count| count.set(count.get() + 1));
         self.ignored.store(self.observing.load(Relaxed), Relaxed);
         if let Some(wide) = &self.wide {
             for (learned, observed) in wide.learned.iter().zip(wide.observing.iter()) {
@@ -450,6 +474,97 @@ impl StructCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resetting_a_learned_nonzero_visitor_identity_clears_its_address() {
+        let headers: ByteRecord = ["kept", "ignored"].into_iter().collect();
+        let mut cache = StructCache::new();
+        cache.sync(Some(&headers));
+        assert!(!cache.begin_struct("Target", "Name", 17));
+        cache.note_ignored(1);
+        cache.commit();
+        assert!(cache.begin_struct("Target", "Name", 17));
+        assert_eq!(cache.key_visit_map.load(Relaxed), 17);
+        assert_eq!(cache.ignored_mask(), 2);
+        cache.reset();
+        assert_eq!(cache.key_visit_map.load(Relaxed), 0);
+        assert!(!cache.begin_struct("Target", "Name", 17));
+        assert_eq!(cache.ignored_mask(), 0);
+    }
+
+    #[test]
+    fn atomic_identity_requires_both_address_and_length_to_match() {
+        let key = AtomicKey::unset();
+        key.store(17, 5);
+        assert!(key.holds(17, 5));
+        assert!(!key.holds(18, 5));
+        assert!(!key.holds(17, 6));
+        assert!(!key.holds(18, 6));
+    }
+
+    #[test]
+    fn repeated_header_cache_preserves_the_earliest_duplicate_and_resets() {
+        let mut cache = StructCache::new();
+        assert_eq!(cache.first_repeated_column(), None);
+        for (names, repeated) in [
+            (vec!["x", "a", "x", "a", "a"], Some(2)),
+            (vec!["z", "z", "a", "b", "a"], Some(1)),
+            (vec!["x", "y"], None),
+        ] {
+            let headers: ByteRecord = names.into_iter().collect();
+            cache.sync(Some(&headers));
+            assert_eq!(cache.first_repeated_column(), repeated);
+            assert_eq!(cache.first_repeated_column(), repeated);
+            assert_ne!(cache.repeated.load(Relaxed), 0);
+            cache.reset();
+            assert_eq!(cache.repeated.load(Relaxed), 0);
+            assert_eq!(cache.first_repeated_column(), None);
+        }
+    }
+
+    #[test]
+    fn cache_identity_changes_discard_learning_even_with_equal_length_names() {
+        let mut cache = StructCache::new();
+        let headers: ByteRecord = ["first", "second"].into_iter().collect();
+        cache.sync(Some(&headers));
+        for (target, name, address) in [
+            ("TargetA", "NameA", 10),
+            ("TargetB", "NameA", 10),
+            ("TargetB", "NameB", 10),
+            ("TargetB", "NameB", 20),
+        ] {
+            assert!(!cache.begin_struct(target, name, address));
+            cache.note_ignored(1);
+            cache.commit();
+            assert!(cache.begin_struct(target, name, address));
+            assert_eq!(cache.ignored_mask(), 2);
+            assert!(cache.begin_struct_slow(true, target, name, address));
+        }
+        let invalid = String::from_utf8(vec![0xff])
+            .expect_err("invalid byte")
+            .utf8_error();
+        cache.invalid = Some((1, invalid));
+        assert!(!cache.begin_struct("TargetB", "NameB", 20));
+        assert!(!cache.begin_struct_slow(true, "TargetB", "NameB", 20));
+        cache.sync(Some(&headers));
+        assert!(cache.invalid.is_none());
+        assert!(!cache.begin_struct("TargetB", "NameB", 20));
+    }
+
+    #[test]
+    fn new_cache_cannot_skip_or_commit_unobserved_columns() {
+        let cache = StructCache::new();
+        assert_eq!(cache.columns, 0);
+        assert_eq!(cache.key_visit_map.load(Relaxed), 0);
+        assert_eq!(cache.ignored.load(Relaxed), 0);
+        assert_eq!(cache.observing.load(Relaxed), 0);
+        assert!(!cache.learned.load(Relaxed));
+        assert!(!cache.active.load(Relaxed));
+        assert_eq!(cache.repeated.load(Relaxed), 0);
+        cache.commit();
+        assert!(!cache.learned.load(Relaxed));
+        assert!(!cache.begin_struct("Target", "Name", 1));
+    }
 
     #[test]
     fn test_struct_cache_wide_and_sync() {

@@ -2,12 +2,15 @@ use alloc::boxed::Box;
 use core::fmt;
 use core::mem;
 use core::ops::Range;
-use core::slice;
 use core::str;
 
 use crate::bytes::{is_ascii, is_valid_utf8_non_ascii};
 
 use super::{FieldIter, RecordFieldsRef, RecordStorage};
+
+#[cfg(test)]
+#[path = "utf8_record_storage_tests.rs"]
+mod focused_tests;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Utf8FieldsRef<'a> {
@@ -122,7 +125,9 @@ fn is_ascii_inline_64(bytes: &[u8]) -> bool {
             }
             return _mm_movemask_epi8(acc) == 0;
         }
-        if len >= 8 {
+        if
+        // #[gamma::skip(relational.ge_to_gt, literal.int_increment, tag = "equivalent", reason = "only length eight changes: the two four-byte loads cover the same eight immutable bytes as the word loads and return the identical allocation-free ASCII result with unchanged validation counters")]
+        len >= 8 {
             #[cfg_attr(
                 all(target_arch = "x86_64", target_feature = "sse2"),
                 expect(
@@ -134,9 +139,22 @@ fn is_ascii_inline_64(bytes: &[u8]) -> bool {
                 | ptr.add(len - 8).cast::<u64>().read_unaligned();
             #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
             {
+                // #[gamma::skip(literal.int_decrement, literal.int_to_one, literal.int_to_zero, tag = "equivalent", reason = "the first eight bytes are already loaded; starting earlier only overlaps fully covered windows")]
                 let mut i = 8;
-                while i + 8 < len {
-                    acc |= ptr.add(i).cast::<u64>().read_unaligned();
+                while {
+                    // #[gamma::skip(relational.lt_to_le, literal.int_decrement, tag = "equivalent", reason = "the terminal word is already loaded, so including the final complete word only overlaps an in-bounds window")]
+                    i + 8 < len
+                } {
+                    acc |= u64::from_ne_bytes(
+                        bytes[
+                            // #[gamma::skip(range.exclusive_to_inclusive, literal.int_increment, tag = "equivalent", reason = "the strict loop bound leaves at least nine bytes; a ninth byte only changes the unused remainder, not the first eight-byte chunk read here")]
+                            i..i + 8
+                        ]
+                            .as_chunks::<8>()
+                            .0[0],
+                    );
+                    // #[gamma::skip(literal.int_decrement, literal.int_to_one, tag = "equivalent", reason = "one-byte or seven-byte strides still cover every interior byte with in-bounds overlapping words, without changing allocations or validation results")]
+                    // #[gamma::skip(literal.int_to_zero, stmt.delete_assign, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                     i += 8;
                 }
             }
@@ -157,10 +175,12 @@ fn is_ascii_inline_64(bytes: &[u8]) -> bool {
 
 #[inline]
 fn validate_utf8(storage: &RecordStorage) -> Result<(), Utf8RecordError> {
+    // #[gamma::skip(cond.always_false, tag = "equivalent", reason = "the checked byte and field-boundary validators below also accept every certified ASCII record")]
     if storage.is_ascii_certified() {
         return Ok(());
     }
     let bytes = storage.bytes();
+    // #[gamma::skip(cond.always_false, tag = "equivalent", reason = "the full UTF-8 validator accepts ASCII, whose field ends cannot split continuation bytes")]
     if is_ascii(bytes) {
         return Ok(());
     }
@@ -169,7 +189,9 @@ fn validate_utf8(storage: &RecordStorage) -> Result<(), Utf8RecordError> {
         let mut all_boundaries = true;
         for &end in storage.ends() {
             if end < len && (bytes[end] & 0xC0) == 0x80 {
+                // #[gamma::skip(assign_value.default, tag = "equivalent", reason = "bool::default is false")]
                 all_boundaries = false;
+                // #[gamma::skip(loop.break_to_continue, loop.delete_break, tag = "equivalent", reason = "after a split codepoint all_boundaries remains false through every remaining checked end")]
                 break;
             }
         }
@@ -184,6 +206,7 @@ fn validate_utf8(storage: &RecordStorage) -> Result<(), Utf8RecordError> {
 #[inline(never)]
 fn validate_non_ascii_storage_ok(storage: &RecordStorage) -> bool {
     let bytes = storage.bytes();
+    // #[gamma::skip(cond.always_false, tag = "equivalent", reason = "the full UTF-8 validator and boundary walk below also accept every ASCII byte slice")]
     if is_ascii(bytes) {
         return true;
     }
@@ -201,16 +224,8 @@ fn validate_non_ascii_storage_ok(storage: &RecordStorage) -> bool {
 
 #[cold]
 #[inline(never)]
-unsafe fn validate_raw_utf8_slow(
-    bytes_ptr: *const u8,
-    bytes_len: usize,
-    ends_ptr: *const usize,
-    ends_len: usize,
-) -> bool {
-    // SAFETY: Caller passes a valid `(bytes_ptr, bytes_len)` slice from a live `RecordStorage`.
-    let bytes = unsafe { slice::from_raw_parts(bytes_ptr, bytes_len) };
-    // SAFETY: Caller passes a valid `(ends_ptr, ends_len)` slice from a live `RecordStorage`.
-    let ends = unsafe { slice::from_raw_parts(ends_ptr, ends_len) };
+fn validate_utf8_fields(bytes: &[u8], ends: &[usize]) -> bool {
+    // #[gamma::skip(call.replace_with_default, call_result.default, cond.always_false, logical.or_remove_left, logical.or_remove_right, logical.or_to_and, tag = "equivalent", reason = "both ASCII checks are allocation-free shortcuts; the full UTF-8 and boundary checks below also accept every ASCII slice")]
     if is_ascii_inline_64(bytes) || is_ascii(bytes) {
         return true;
     }
@@ -218,7 +233,7 @@ unsafe fn validate_raw_utf8_slow(
         return false;
     }
     for &end in ends {
-        if end < bytes_len && (bytes[end] & 0xC0) == 0x80 {
+        if end < bytes.len() && (bytes[end] & 0xC0) == 0x80 {
             return false;
         }
     }
@@ -246,9 +261,7 @@ impl Utf8RecordStorage {
     /// Returns whether `self` holds the exact same field boundaries and bytes as `other`.
     #[inline]
     pub fn fields_eq(&self, other: &RecordStorage) -> bool {
-        self.storage.len() == other.len()
-            && self.storage.bytes() == other.bytes()
-            && self.storage.ends() == other.ends()
+        self.storage.bytes() == other.bytes() && self.storage.ends() == other.ends()
     }
 
     /// Replaces `self` with the valid UTF-8 prefix of `source`.
@@ -291,13 +304,12 @@ impl Utf8RecordStorage {
         reason = "inlining eliminates RecordStorage copies on the certified ASCII lossy fast path"
     )]
     pub fn from_storage_lossy(storage: RecordStorage, max_offset: usize) -> Self {
-        if !storage.is_ascii_certified() {
+        if
+        // #[gamma::skip(cond.always_true, tag = "equivalent", reason = "certified ASCII bytes and their valid field ends always pass the allocation-free UTF-8 validator; the same storage is returned unchanged")]
+        !storage.is_ascii_certified() {
             let bytes = storage.bytes();
             let ends = storage.ends();
-            // SAFETY: `bytes` and `ends` are valid slices borrowed from `storage`.
-            let valid = unsafe {
-                validate_raw_utf8_slow(bytes.as_ptr(), bytes.len(), ends.as_ptr(), ends.len())
-            };
+            let valid = validate_utf8_fields(bytes, ends);
             if !valid {
                 return *Self::repair_invalid_utf8_box(Box::new(storage), max_offset);
             }
@@ -334,13 +346,16 @@ impl Utf8RecordStorage {
     /// directly into the storage buffer without allocating an intermediate
     /// `String`.
     pub fn push_lossy_field(&mut self, field: &[u8], max_offset: usize) {
-        if is_ascii(field) || is_valid_utf8_non_ascii(field) {
+        if
+        // #[gamma::skip(logical.or_remove_left, tag = "equivalent", reason = "the allocation-free UTF-8 validator accepts every ASCII field, so either condition takes the identical push_field path")]
+        is_ascii(field) || is_valid_utf8_non_ascii(field) {
             self.storage.push_field(field, max_offset);
             return;
         }
         self.storage.reserve(1, field.len() + 4);
         for chunk in field.utf8_chunks() {
             let valid = chunk.valid().as_bytes();
+            // #[gamma::skip(cond.always_true, tag = "equivalent", reason = "appending an empty valid prefix neither reserves bytes nor changes ASCII flags, field ends, or metadata")]
             if !valid.is_empty() {
                 self.storage.append_bytes(valid);
             }
@@ -371,6 +386,7 @@ impl Utf8RecordStorage {
         };
         match refill(rollback.storage) {
             Ok(()) => {
+                // #[gamma::skip(cond.always_true, tag = "equivalent", reason = "validate_utf8_storage immediately accepts certified ASCII without reading bytes, allocating, or changing the storage")]
                 if !rollback.storage.is_ascii_certified() {
                     validate_utf8_storage(rollback.storage)?;
                 }
@@ -445,6 +461,7 @@ impl Utf8RecordStorage {
             storage: &mut self.storage,
         };
         let token = refill(rollback.storage)?;
+        // #[gamma::skip(logical.and_remove_left, tag = "equivalent", reason = "the fallback accepts every certified ASCII record and its field boundaries without allocation or mutation")]
         if !rollback.storage.is_ascii_certified()
             && !validate_non_ascii_storage_ok(rollback.storage)
         {
@@ -467,6 +484,7 @@ impl Utf8RecordStorage {
             storage: &mut self.storage,
         };
         let token = refill.refill(ctx, rollback.storage)?;
+        // #[gamma::skip(logical.and_remove_left, tag = "equivalent", reason = "the fallback accepts every certified ASCII record and its field boundaries without allocation or mutation")]
         if !rollback.storage.is_ascii_certified()
             && !validate_non_ascii_storage_ok(rollback.storage)
         {

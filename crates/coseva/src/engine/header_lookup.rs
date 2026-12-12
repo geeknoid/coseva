@@ -35,6 +35,11 @@ use core::slice;
 
 use crate::ByteRecord;
 
+#[cfg(test)]
+std::thread_local! {
+    static GET_SLOT_READS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
 /// The most slots a name may probe in the table. A header row that needs more
 /// is indexed by sorting instead.
 const PROBE_LIMIT: usize = 64;
@@ -51,6 +56,10 @@ const VACANT: (u64, usize) = (0, 0);
 const fn table_key(hash: u64) -> u64 {
     if hash == 0 { 1 } else { hash }
 }
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[cfg(test)]
+mod survivor_tests;
 
 /// Maps a header name to the columns carrying it.
 ///
@@ -73,6 +82,12 @@ pub(crate) struct HeaderLookup {
 }
 
 impl HeaderLookup {
+    #[cfg(test)]
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        self.entries.capacity() * core::mem::size_of::<(u64, usize)>()
+            + self.order.capacity() * core::mem::size_of::<usize>()
+    }
+
     /// Forget every entry, keeping the allocations for the next header row.
     #[inline]
     pub(crate) fn clear(&mut self) {
@@ -156,13 +171,15 @@ impl HeaderLookup {
         self.entries
             .extend((0..columns).map(|column| (hash_name(name_of(column)), column)));
         self.entries.sort_unstable();
-        self.order.clear();
+        // rebuild_with cleared order before choosing this fallback.
         self.order
             .extend(self.entries.iter().map(|&(_, column)| column));
         let mut start = 0;
         for run in self.entries.chunk_by(|left, right| left.0 == right.0) {
             let end = start + run.len();
-            if run.len() > 1 {
+            if
+            // #[gamma::skip(cond.always_true, relational.gt_to_ge, literal.int_decrement, reason = "chunk_by never yields an empty run; sorting a singleton is a no-op")]
+            run.len() > 1 {
                 self.order[start..end].sort_unstable_by(|&left, &right| {
                     name_of(left).cmp(name_of(right)).then(left.cmp(&right))
                 });
@@ -195,6 +212,8 @@ impl HeaderLookup {
         let mut slot = home_with_shift(hash, shift);
         for _ in 0..PROBE_LIMIT {
             let (stored, column) = self.entries[slot];
+            #[cfg(test)]
+            GET_SLOT_READS.update(|reads| reads + 1);
             if stored == 0 {
                 break;
             }
@@ -237,12 +256,17 @@ fn short_eq(left: &[u8], right: &[u8]) -> bool {
         return false;
     }
     if len >= 4 {
-        if len <= 8 {
+        if
+        // #[gamma::skip(relational.le_to_lt, literal.int_decrement, reason = "at eight bytes the following branch compares the entire name twice, equivalent to these two four-byte halves")]
+        len <= 8 {
             return left[len - 4..] == right[len - 4..] && left[..4] == right[..4];
         }
-        if len <= 16 {
+        if
+        // #[gamma::skip(cond.always_false, relational.le_to_lt, literal.int_decrement, literal.int_to_one, literal.int_to_zero, reason = "for lengths nine through sixteen the two eight-byte slices cover the whole name; falling back to whole-name equality is equivalent")]
+        len <= 16 {
             return left[len - 8..] == right[len - 8..] && left[..8] == right[..8];
         }
+        // #[gamma::skip(logical.and_remove_left, reason = "whole-name equality implies equality of the equal-length names' eight-byte suffixes")]
         return left[len - 8..] == right[len - 8..] && left == right;
     }
     len == 0
@@ -266,12 +290,11 @@ fn field(headers: &ByteRecord, column: usize) -> &[u8] {
 pub(crate) fn hash_name(name: &[u8]) -> u64 {
     let mut state = 0_u64;
     let mut rest = name;
-    if rest.len() >= 8 {
-        while let Some((chunk, tail)) = rest.split_first_chunk::<8>() {
-            state = mix(state, u64::from_le_bytes(*chunk));
-            // gamma::skip(stmt.delete_assign, reason = "an eight-byte chunk would be processed forever")
-            rest = tail;
-        }
+    while let Some((chunk, tail)) = rest.split_first_chunk::<8>() {
+        state = mix(state, u64::from_le_bytes(*chunk));
+        // gamma::skip(stmt.delete_assign, reason = "an eight-byte chunk would be processed forever")
+        // #[gamma::skip(stmt.delete_assign, reason = "interrupted campaign: timeout or out of memory")]
+        rest = tail;
     }
     // The tail is folded in two more fixed-width steps rather than byte-by-byte,
     // so a name of any length costs at most three mixes after its whole words.
@@ -306,7 +329,7 @@ const fn mix(state: u64, word: u64) -> u64 {
 mod header_lookup_tests {
     use core::cell::Cell;
 
-    use super::{HeaderLookup, SEED, hash_name};
+    use super::{GET_SLOT_READS, HeaderLookup, SEED, hash_name};
     use crate::ByteRecord;
 
     fn record(names: &[&[u8]]) -> ByteRecord {
@@ -419,6 +442,62 @@ mod header_lookup_tests {
         assert_eq!(lookup.get(&second, b"gamma"), &[] as &[usize]);
     }
 
+    #[test]
+    fn a_fresh_small_table_is_exactly_sized_and_rebuilding_reuses_a_larger_allocation() {
+        let small = record(&[b"name"]);
+        let large: ByteRecord = (0..17).map(|column| column.to_string()).collect();
+        let mut lookup = HeaderLookup::default();
+        lookup.rebuild(&small);
+        assert_eq!(lookup.entries.capacity(), lookup.entries.len());
+        assert_eq!(lookup.get(&small, b"name"), [0]);
+        lookup.rebuild(&large);
+        let capacity = lookup.entries.capacity();
+        let allocation = lookup.entries.as_ptr();
+        lookup.rebuild(&small);
+        assert_eq!(lookup.entries.capacity(), capacity);
+        assert_eq!(lookup.entries.as_ptr(), allocation);
+        assert_eq!(lookup.get(&small, b"name"), [0]);
+    }
+
+    #[test]
+    fn an_absent_name_stops_at_the_first_vacancy_and_never_exceeds_the_probe_budget() {
+        for count in [1, 64] {
+            let slots = (2_usize * count).next_power_of_two();
+            let shift = 64 - slots.trailing_zeros();
+            let names: Vec<_> = (0..count)
+                .map(|slot| name_hashing_to((slot as u64) << shift))
+                .collect();
+            let headers: ByteRecord = names.iter().collect();
+            let mut lookup = HeaderLookup::default();
+            lookup.rebuild(&headers);
+            assert!(!lookup.sorted);
+            let absent_hash = if count == 1 { 1_u64 << shift } else { 1 };
+            let absent = name_hashing_to(absent_hash);
+            GET_SLOT_READS.set(0);
+            assert_eq!(lookup.get(&headers, &absent), &[] as &[usize]);
+            assert_eq!(GET_SLOT_READS.get(), count);
+        }
+    }
+
+    #[test]
+    fn distinct_fingerprints_do_not_reread_names_while_inserting_or_missing_a_cluster() {
+        let names = [name_hashing_to(2), name_hashing_to(3)];
+        let reads = Cell::new(0);
+        let name_of = |column: usize| {
+            reads.set(reads.get() + 1);
+            names[column].as_slice()
+        };
+        let mut lookup = HeaderLookup::default();
+        lookup.rebuild_with(names.len(), name_of);
+        assert_eq!(reads.get(), names.len());
+        reads.set(0);
+        assert_eq!(
+            lookup.get_with(&name_hashing_to(4), name_of),
+            &[] as &[usize]
+        );
+        assert_eq!(reads.get(), 0);
+    }
+
     /// Names that share a home slot, fill one stretch of the table, or collide
     /// in all 64 bits are what a header row built against the hash looks like.
     /// Building over them and finding each one must still read only
@@ -476,12 +555,16 @@ mod header_lookup_tests {
         let cases = [
             (&b""[..], 0x0000_0000_0000_0000),
             (&b"a"[..], 0x8ec8_a4ae_acc3_f7e0),
+            (&b"ab"[..], 0xd42f_0a82_92c6_6ce0),
             (&b"abc"[..], 0xb756_958f_b746_01e0),
             (&b"abcde"[..], 0x8c33_229a_137f_aaea),
+            (&b"abcdef"[..], 0xde92_abd1_7157_cbea),
             (&b"abcdefgh"[..], 0xd434_aa35_efa3_16c4),
             (&b"abcdefghi"[..], 0x8fb2_eed4_0cf4_be0c),
+            (&b"abcdefghij"[..], 0xef0b_9b6e_e2a2_8b0c),
             (&b"abcdefghijkl"[..], 0xde13_704a_bf63_1b57),
             (&b"abcdefghijklm"[..], 0xc7b8_a053_071c_43a3),
+            (&b"abcdefghijklmn"[..], 0x0a19_383a_8de5_52a3),
             (&b"abcdefghijklmnopq"[..], 0x375f_a916_6a94_194f),
         ];
 

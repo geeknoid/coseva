@@ -3,7 +3,18 @@ use crate::config::{BlankRecords, Escape, Quoting, RecordEnding};
 use crate::format::{Csv, CsvFormat, same_format};
 use crate::search::{find1_near, find2_near, find3_near, find4_near};
 
+#[cfg(test)]
+#[path = "generate_tests.rs"]
+mod survivor_tests;
+
 type CountedEncoder<F, T> = fn(&mut RecordCore<F>, &T) -> Result<(usize, u64), Error>;
+
+#[cfg(test)]
+std::thread_local! {
+    static PARSER_BUILDS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    static RECORD_VALIDATIONS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    static NEWLINE_SCAN_BYTES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
 
 const fn should_flush_buffer(buffered: usize, threshold: usize) -> bool {
     buffered >= threshold
@@ -101,6 +112,7 @@ where
             values,
             options,
             encode,
+            // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "the format was validated above; omitting an output BOM preserves validity, and an empty buffer needs no existing-record validation")]
             RecordCore::<Csv>::build(Vec::new(), format, encode)?,
         )
     } else {
@@ -110,6 +122,7 @@ where
             values,
             options,
             encode,
+            // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "the format was validated above; omitting an output BOM preserves validity, and an empty buffer needs no existing-record validation")]
             RecordCore::<Dynamic>::build(Vec::new(), format, encode)?,
         )
     }
@@ -152,6 +165,7 @@ where
                 &mut validator,
             )?;
             flushed = sink.len;
+            // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "this is the first entry: count increments from zero, its pending block cannot fill, and no index write or flush is attempted")]
             record_entry(&mut entries, offset, &mut newlines, record_newlines)?;
         }
 
@@ -180,25 +194,27 @@ where
                 flushed = sink.len;
                 first
             } else {
-                let offset = buffer_offset(flushed, start)?;
-                let record_newlines = if F::OPTIONS == Some(FormatOptions::CSV)
+                buffer_offset(flushed, start).and_then(|offset| {
+                    let record_newlines = if F::OPTIONS == Some(FormatOptions::CSV)
                     && record.len() <= options.limits.max_record_bytes
+                    // #[gamma::skip(literal.int_decrement, tag = "equivalent", reason = "a prior parser-visible record passed the same limits, so max_fields is at least one; max(0) and max(1) have the same eligibility")]
                     && emitted_fields.max(1) <= options.limits.max_fields
                     && record.len() - 1 <= options.limits.max_field_bytes
-                {
-                    // The static emitter frames exactly one record and counts
-                    // its fields. No field can exceed the whole record prefix.
-                    emitted_newlines
-                } else {
-                    validate_record(
-                        fast.as_ref(),
-                        &mut validator,
-                        record,
-                        format,
-                        options.limits,
-                    )?
-                };
-                (offset, record_newlines)
+                    {
+                        // The static emitter frames exactly one record and counts
+                        // its fields. No field can exceed the whole record prefix.
+                        emitted_newlines
+                    } else {
+                        validate_record(
+                            fast.as_ref(),
+                            &mut validator,
+                            record,
+                            format,
+                            options.limits,
+                        )?
+                    };
+                    Ok((offset, record_newlines))
+                })?
             };
             record_entry(&mut entries, offset, &mut newlines, record_newlines)?;
             if should_flush_buffer(core.len(), threshold.get()) {
@@ -431,6 +447,8 @@ impl RecordValidator {
     }
 
     fn build_parser(format: FormatOptions, limits: Limits) -> Result<ByteReader<Dynamic>, Error> {
+        #[cfg(test)]
+        PARSER_BUILDS.update(|count| count + 1);
         ByteReader::with_options(
             format.read_bom(ReadBom::Preserve),
             ParseOptions::new()
@@ -462,15 +480,19 @@ impl RecordValidator {
     fn validate_with_parser(&mut self, record: &[u8]) -> Result<(), Error> {
         let mut parser = match self.parser.take() {
             Some(mut parser) => {
+                // #[gamma::skip(stmt.delete_call, reason = "stored parsers already came from into_reset_reader or the explicit reset in the multiple-record error branch")]
                 parser.reset();
                 parser
             }
+            // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "successful construction validated this exact preserved-BOM format; the fixed headerless MatchFirst parser options and limits are unchanged")]
             None => Self::build_parser(self.format, self.limits)?,
         };
         let mut count = 0usize;
         {
+            // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "a reset parser has no active operation, cancellation or failure; push only checks those states and does not parse the supplied bytes")]
             let mut items = parser.push(record)?;
             while let Some(mut line) = items.next_line()? {
+                // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "non-EOF advancement materialized this record before yielding it; immediate record access reuses its valid spans and cannot discover another parse or limit error")]
                 line.record()?;
                 count += 1;
                 if count > 1 {
@@ -479,6 +501,7 @@ impl RecordValidator {
             }
         }
         if count > 1 {
+            // #[gamma::skip(stmt.delete_call, reason = "the next reuse resets the stored parser before pushing another independent record")]
             parser.reset();
             self.parser = Some(parser);
             return Err(Error::detailed(
@@ -486,39 +509,29 @@ impl RecordValidator {
                 ENCODED_VALUE_MULTIPLE_RECORDS,
             ));
         }
+        // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "the pushed operation was fully drained with every record materialized successfully; the early multi-record exit returned above, so no failure or cancellation can reach finish")]
         let mut tail = parser.finish()?;
-        let mut err = None;
-        loop {
-            match tail.next_line() {
-                Ok(Some(mut line)) => {
-                    if let Err(e) = line.record() {
-                        err = Some(e);
-                        break;
-                    }
-                    count += 1;
-                    if count > 1 {
-                        err = Some(Error::detailed(
-                            ErrorKind::Encode,
-                            ENCODED_VALUE_MULTIPLE_RECORDS,
-                        ));
-                        break;
-                    }
-                }
-                Ok(None) => break,
-                Err(e) => {
-                    err = Some(e);
-                    break;
+        let result = (|| {
+            while let Some(mut line) = {
+                // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "at EOF positioning is lazy and headers are settled; all earlier records were materialized, and the first tail materialization error returns immediately below")]
+                tail.next_line()?
+            } {
+                line.record()?;
+                count += 1;
+                if count > 1 {
+                    return Err(Error::detailed(
+                        ErrorKind::Encode,
+                        ENCODED_VALUE_MULTIPLE_RECORDS,
+                    ));
                 }
             }
-        }
+            if count == 0 {
+                return Err(Error::detailed(ErrorKind::Encode, ENCODED_VALUE_NO_RECORD));
+            }
+            Ok(())
+        })();
         self.parser = tail.into_reset_reader();
-        if let Some(error) = err {
-            return Err(error);
-        }
-        if count == 0 {
-            return Err(Error::detailed(ErrorKind::Encode, ENCODED_VALUE_NO_RECORD));
-        }
-        Ok(())
+        result
     }
 }
 
@@ -665,6 +678,8 @@ impl FastValidator {
     /// [`FastValidator`]). Returns `Err` when the record violates `limits` or
     /// disappears as a blank line.
     fn validate(&self, record: &[u8], limits: Limits) -> Result<Option<u64>, Error> {
+        #[cfg(test)]
+        RECORD_VALIDATIONS.update(|count| count + 1);
         let terminator_len = if self.crlf { 2 } else { 1 };
         let Some(content_len) = record.len().checked_sub(terminator_len) else {
             return Ok(None);
@@ -678,6 +693,7 @@ impl FastValidator {
         if !terminator_matches {
             return Ok(None);
         }
+        // #[gamma::skip(logical.or_remove_left, tag = "equivalent", reason = "crlf is set only for RecordEnding::CrLf, whose terminator byte is always LF")]
         let mut newlines = u64::from(self.crlf || self.terminator == b'\n');
 
         // A blank-skipping format never turns this record into one the
@@ -697,6 +713,7 @@ impl FastValidator {
                 Location::UNKNOWN,
             ));
         }
+        // #[gamma::skip(cond.always_false, tag = "equivalent", reason = "after blank skipping, the general loop scans one empty field: it returns the same line count or the same zero-field-limit error without allocating")]
         if content_len == 0 {
             return if limits.max_fields == 0 {
                 // `BlankRecords::Preserve` reads a zero-content record back as
@@ -783,6 +800,8 @@ impl FastValidator {
                     let at = cursor + find1_near(self.quote, &content[cursor..])?;
                     if content.get(at + 1) == Some(&self.quote) {
                         // gamma::skip(stmt.delete_assign, arith.add_to_sub, reason = "without advancing beyond the doubled quote, the scanner repeatedly finds the same escape pair")
+                        // #[gamma::skip(stmt.delete_assign, reason = "interrupted campaign: timeout or out of memory")]
+                        // #[gamma::skip(literal.int_to_zero, reason = "interrupted campaign: timeout or out of memory")]
                         cursor = at + 2;
                     } else {
                         break at;
@@ -802,6 +821,7 @@ impl FastValidator {
                             return None;
                         };
                         // gamma::skip(stmt.delete_assign, arith.sub_to_div, reason = "without advancing beyond the backslash pair, the scanner repeatedly finds the same escape pair")
+                        // #[gamma::skip(stmt.delete_assign, reason = "interrupted campaign: timeout or out of memory")]
                         cursor = content.len() - tail.len();
                     } else {
                         break at;
@@ -918,6 +938,7 @@ impl FastValidator {
                     return None;
                 };
                 // gamma::skip(stmt.delete_assign, assign_value.default, arith.sub_to_div, reason = "without advancing beyond the escaped pair, the scanner repeatedly finds the same escape byte")
+                // #[gamma::skip(stmt.delete_assign, reason = "interrupted campaign: timeout or out of memory")]
                 cursor = content.len() - tail.len();
                 continue;
             }
@@ -957,6 +978,8 @@ fn record_entry<X: Write>(
     reason = "records are short and a byte-count dependency is not worth taking"
 )]
 fn count_newlines(record: &[u8]) -> u64 {
+    #[cfg(test)]
+    NEWLINE_SCAN_BYTES.update(|count| count + record.len());
     record.iter().filter(|&&byte| byte == b'\n').count() as u64
 }
 
@@ -983,6 +1006,7 @@ impl<W> HashingWriter<W> {
     where
         W: Write,
     {
+        // #[gamma::skip(cond.always_false, logical.and_remove_left, logical.and_remove_right, logical.and_to_or, relational.eq_to_ne, literal.int_increment, option.is_none_to_is_some, reason = "before this sole finalization no hasher implies zero length, and a zero-length incremental hash contains only empty writes; all replacements choose between identical one-shot and streaming hashes")]
         if self.len == 0 && self.hasher.is_none() {
             let mut remaining = tail;
             while !remaining.is_empty() {
@@ -1000,11 +1024,14 @@ impl<W> HashingWriter<W> {
                                 WRITE_OVERRAN_BUFFER,
                             ));
                         }
+                        // #[gamma::skip(try.propagate_to_unwrap, reason = "this branch starts at length zero and accepts at most the single tail slice's usize-sized byte count")]
                         self.len = self.len.checked_add(written as u64).ok_or_else(|| {
                             io::Error::new(io::ErrorKind::InvalidData, OUTPUT_LENGTH_OVERFLOW)
                         })?;
+                        // #[gamma::skip(stmt.delete_assign, tag = "outofmem", reason = "written by cargo gamma suppress 2026-12-11")]
                         remaining = &remaining[written..];
                     }
+                    // #[gamma::skip(match_guard.always_true, match_guard.negate, relational.eq_to_ne, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                     Err(error) => return Err(error),
                 }

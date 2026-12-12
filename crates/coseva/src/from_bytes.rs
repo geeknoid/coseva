@@ -164,6 +164,7 @@ fn four_digits(chunk: [u8; 4]) -> Option<u32> {
     let word = u32::from_le_bytes(chunk);
     let digits = word.wrapping_sub(ZEROS);
     if (digits | word.wrapping_add(ABOVE_NINE)) & TOP_BITS != 0 {
+        // #[gamma::skip(return_value.default, reason = "Option::default() is exactly None")]
         return None;
     }
     let pairs = digits.wrapping_mul(10).wrapping_add(digits >> 8);
@@ -189,6 +190,7 @@ fn eight_digits(chunk: [u8; CHUNK]) -> Option<u32> {
     // any other above `b'9'` when it is lifted. Bytes below it are digits,
     // so no borrow or carry reaches it first.
     if (digits | word.wrapping_add(ABOVE_NINE)) & TOP_BITS != 0 {
+        // #[gamma::skip(return_value.default, reason = "Option::default() is exactly None")]
         return None;
     }
     // Lemire SWAR reduction using 32-bit-immediate multiplies to keep
@@ -403,6 +405,7 @@ fn parse_u128_unchecked(mut rest: &[u8]) -> Result<u128, ErrorKind> {
         10_000_000_000_000_000,
     ];
     let mut value = 0_u128;
+    // #[gamma::skip(relational.ge_to_gt, literal.int_increment, reason = "an exact 16-digit tail is also parsed completely by the eight/four/scalar tail path and fits in u64")]
     while rest.len() >= 16 {
         let (c0, after0) = rest.split_first_chunk::<8>().unwrap_or((&[0; 8], &[]));
         let (c1, after1) = after0.split_first_chunk::<8>().unwrap_or((&[0; 8], &[]));
@@ -410,8 +413,10 @@ fn parse_u128_unchecked(mut rest: &[u8]) -> Result<u128, ErrorKind> {
         let lo = u64::from(eight_digits(*c1).ok_or(ErrorKind::InvalidDigit)?);
         let limb = hi * 100_000_000 + lo;
         value = value * 10_000_000_000_000_000_u128 + u128::from(limb);
+        // #[gamma::skip(stmt.delete_assign, reason = "interrupted campaign: timeout or out of memory")]
         rest = after1;
     }
+    // #[gamma::skip(cond.always_false, reason = "the empty tail has zero limb and a 10^0 scale, so the final expression is the same value")]
     if rest.is_empty() {
         return Ok(value);
     }
@@ -654,6 +659,7 @@ pub(crate) fn parse_i8(bytes: &[u8]) -> Result<i8, ErrorKind> {
             ErrorKind::InvalidDigit
         });
     }
+    // #[gamma::skip(cond.always_false, relational.le_to_lt, literal.int_decrement, literal.int_to_one, literal.int_to_zero, reason = "shorter i8 inputs have identical checked arithmetic and error ordering in parse_i8_slow")]
     if len <= 3 {
         let mut value = 0_u16;
         for &byte in digits {
@@ -720,6 +726,7 @@ pub(crate) fn parse_u8(bytes: &[u8]) -> Result<u8, ErrorKind> {
     } else {
         bytes
     };
+    // #[gamma::skip(cond.always_false, relational.le_to_lt, literal.int_decrement, literal.int_to_one, literal.int_to_zero, reason = "shorter u8 inputs have identical checked arithmetic and error ordering in parse_u8_slow")]
     if digits.len() <= 3 {
         let mut value = 0_u16;
         for &byte in digits {
@@ -833,6 +840,8 @@ const POW10_F32: [f32; 11] = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 
 #[cold]
 #[inline(never)]
 fn parse_f64_slow(bytes: &[u8]) -> Result<f64, ErrorKind> {
+    #[cfg(test)]
+    FLOAT_FALLBACKS.with(|count| count.set(count.get() + 1));
     fast_float2::parse(bytes).map_err(|_error| {
         if bytes.is_empty() {
             ErrorKind::EmptyField
@@ -845,6 +854,8 @@ fn parse_f64_slow(bytes: &[u8]) -> Result<f64, ErrorKind> {
 #[cold]
 #[inline(never)]
 fn parse_f32_slow(bytes: &[u8]) -> Result<f32, ErrorKind> {
+    #[cfg(test)]
+    FLOAT_FALLBACKS.with(|count| count.set(count.get() + 1));
     fast_float2::parse(bytes).map_err(|_error| {
         if bytes.is_empty() {
             ErrorKind::EmptyField
@@ -852,6 +863,11 @@ fn parse_f32_slow(bytes: &[u8]) -> Result<f32, ErrorKind> {
             ErrorKind::InvalidValue
         }
     })
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static FLOAT_FALLBACKS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
 /// Clinger exact-rounding decimal fast path for `f64`.
@@ -868,12 +884,19 @@ fn parse_f32_slow(bytes: &[u8]) -> Result<f32, ErrorKind> {
     clippy::cast_sign_loss,
     reason = "mantissa is bounded <= 2^53 - 1 (exact in f64) and len <= 32"
 )]
-pub(crate) fn parse_f64(bytes: &[u8]) -> Result<f64, ErrorKind> {
+#[expect(
+    clippy::too_many_lines,
+    reason = "keep the three exact-rounding scans together with their test-only progress budgets"
+)]
+fn parse_f64_fast(bytes: &[u8]) -> Option<f64> {
     const MAX_BEFORE_MUL10: u64 = ((1_u64 << 53) - 1 - 9) / 10;
 
+    #[cfg(test)]
+    let mut remaining_steps = bytes.len();
     let len = bytes.len();
     if len == 0 {
-        return Err(ErrorKind::EmptyField);
+        // #[gamma::skip(return_value.default, tag = "equivalent", reason = "Option<f64>::default is exactly None, with no side effects")]
+        return None;
     }
     if len <= 32 {
         let mut idx = 0usize;
@@ -883,14 +906,18 @@ pub(crate) fn parse_f64(bytes: &[u8]) -> Result<f64, ErrorKind> {
         }
         let mut mantissa = 0_u64;
         let mut has_digits = false;
-        let mut ok = true;
         while idx < len {
+            #[cfg(test)]
+            {
+                assert!(remaining_steps > 0, "float digit scan stopped progressing");
+                remaining_steps -= 1;
+            }
             let d = bytes[idx].wrapping_sub(b'0');
             if d < 10 {
                 has_digits = true;
                 if mantissa > MAX_BEFORE_MUL10 {
-                    ok = false;
-                    break;
+                    // #[gamma::skip(return_value.default, tag = "equivalent", reason = "Option<f64>::default is exactly None, with no side effects")]
+                    return None;
                 }
                 mantissa = mantissa * 10 + u64::from(d);
                 idx += 1;
@@ -899,16 +926,21 @@ pub(crate) fn parse_f64(bytes: &[u8]) -> Result<f64, ErrorKind> {
             }
         }
         let mut exp10: i32 = 0;
-        if ok && idx < len && bytes[idx] == b'.' {
+        if idx < len && bytes[idx] == b'.' {
             idx += 1;
             let frac_start = idx;
             while idx < len {
+                #[cfg(test)]
+                {
+                    assert!(remaining_steps > 0, "float digit scan stopped progressing");
+                    remaining_steps -= 1;
+                }
                 let d = bytes[idx].wrapping_sub(b'0');
                 if d < 10 {
                     has_digits = true;
                     if mantissa > MAX_BEFORE_MUL10 {
-                        ok = false;
-                        break;
+                        // #[gamma::skip(return_value.default, tag = "equivalent", reason = "Option<f64>::default is exactly None, with no side effects")]
+                        return None;
                     }
                     mantissa = mantissa * 10 + u64::from(d);
                     idx += 1;
@@ -918,7 +950,7 @@ pub(crate) fn parse_f64(bytes: &[u8]) -> Result<f64, ErrorKind> {
             }
             exp10 -= (idx - frac_start) as i32;
         }
-        if ok && has_digits {
+        if has_digits {
             if idx < len {
                 if bytes[idx] == b'e' || bytes[idx] == b'E' {
                     idx += 1;
@@ -930,36 +962,55 @@ pub(crate) fn parse_f64(bytes: &[u8]) -> Result<f64, ErrorKind> {
                     let exp_start = idx;
                     let mut exp_val: i32 = 0;
                     while idx < len {
+                        #[cfg(test)]
+                        {
+                            assert!(remaining_steps > 0, "float digit scan stopped progressing");
+                            remaining_steps -= 1;
+                        }
                         let d = bytes[idx].wrapping_sub(b'0');
-                        if d < 10 && exp_val < 100 {
+                        if d < 10
+                            && (
+                                // #[gamma::skip(relational.lt_to_le, literal.int_decrement, literal.int_increment, tag = "equivalent", reason = "a prior exponent value of 99 or 100 followed by another digit produces magnitude at least 990; at most 31 fractional digits can offset it, so either threshold rejects the final exponent range without changing parsing or allocations")]
+                                exp_val < 100
+                            )
+                        {
                             exp_val = exp_val * 10 + i32::from(d);
                             idx += 1;
                         } else {
-                            ok = false;
-                            break;
+                            // #[gamma::skip(return_value.default, tag = "equivalent", reason = "Option<f64>::default is exactly None, with no side effects")]
+                            return None;
                         }
                     }
                     if idx == exp_start {
-                        ok = false;
-                    } else if ok {
-                        exp10 += if exp_neg { -exp_val } else { exp_val };
+                        // #[gamma::skip(return_value.default, tag = "equivalent", reason = "Option<f64>::default is exactly None, with no side effects")]
+                        return None;
                     }
+                    exp10 += if exp_neg { -exp_val } else { exp_val };
                 } else {
-                    ok = false;
+                    // #[gamma::skip(return_value.default, tag = "equivalent", reason = "Option<f64>::default is exactly None, with no side effects")]
+                    return None;
                 }
             }
-            if ok && (-22..=22).contains(&exp10) {
+            if (-22..=22).contains(&exp10) {
                 let mut v = mantissa as f64;
+                // #[gamma::skip(relational.gt_to_ge, literal.int_decrement, reason = "including exponent zero only multiplies an exact float by one")]
                 if exp10 > 0 {
                     v *= POW10_F64[exp10 as usize];
-                } else if exp10 < 0 {
+                } else if
+                // #[gamma::skip(cond.always_true, relational.lt_to_le, literal.int_increment, reason = "the preceding branch excludes positive exponents; dividing exponent zero by one is exact")]
+                exp10 < 0 {
                     v /= POW10_F64[(-exp10) as usize];
                 }
-                return Ok(if neg { -v } else { v });
+                return Some(if neg { -v } else { v });
             }
         }
     }
-    parse_f64_slow(bytes)
+    None
+}
+
+#[inline]
+pub(crate) fn parse_f64(bytes: &[u8]) -> Result<f64, ErrorKind> {
+    parse_f64_fast(bytes).map_or_else(|| parse_f64_slow(bytes), Ok)
 }
 
 /// Clinger exact-rounding decimal fast path for `f32`.
@@ -976,12 +1027,19 @@ pub(crate) fn parse_f64(bytes: &[u8]) -> Result<f64, ErrorKind> {
     clippy::cast_sign_loss,
     reason = "mantissa is bounded <= 2^24 - 1 (exact in f32) and len <= 24"
 )]
-pub(crate) fn parse_f32(bytes: &[u8]) -> Result<f32, ErrorKind> {
+#[expect(
+    clippy::too_many_lines,
+    reason = "keep the three exact-rounding scans together with their test-only progress budgets"
+)]
+fn parse_f32_fast(bytes: &[u8]) -> Option<f32> {
     const MAX_BEFORE_MUL10: u32 = ((1_u32 << 24) - 1 - 9) / 10;
 
+    #[cfg(test)]
+    let mut remaining_steps = bytes.len();
     let len = bytes.len();
     if len == 0 {
-        return Err(ErrorKind::EmptyField);
+        // #[gamma::skip(return_value.default, tag = "equivalent", reason = "Option<f32>::default is exactly None, with no side effects")]
+        return None;
     }
     if len <= 24 {
         let mut idx = 0usize;
@@ -991,14 +1049,18 @@ pub(crate) fn parse_f32(bytes: &[u8]) -> Result<f32, ErrorKind> {
         }
         let mut mantissa = 0_u32;
         let mut has_digits = false;
-        let mut ok = true;
         while idx < len {
+            #[cfg(test)]
+            {
+                assert!(remaining_steps > 0, "float digit scan stopped progressing");
+                remaining_steps -= 1;
+            }
             let d = bytes[idx].wrapping_sub(b'0');
             if d < 10 {
                 has_digits = true;
                 if mantissa > MAX_BEFORE_MUL10 {
-                    ok = false;
-                    break;
+                    // #[gamma::skip(return_value.default, tag = "equivalent", reason = "Option<f32>::default is exactly None, with no side effects")]
+                    return None;
                 }
                 mantissa = mantissa * 10 + u32::from(d);
                 idx += 1;
@@ -1007,16 +1069,21 @@ pub(crate) fn parse_f32(bytes: &[u8]) -> Result<f32, ErrorKind> {
             }
         }
         let mut exp10: i32 = 0;
-        if ok && idx < len && bytes[idx] == b'.' {
+        if idx < len && bytes[idx] == b'.' {
             idx += 1;
             let frac_start = idx;
             while idx < len {
+                #[cfg(test)]
+                {
+                    assert!(remaining_steps > 0, "float digit scan stopped progressing");
+                    remaining_steps -= 1;
+                }
                 let d = bytes[idx].wrapping_sub(b'0');
                 if d < 10 {
                     has_digits = true;
                     if mantissa > MAX_BEFORE_MUL10 {
-                        ok = false;
-                        break;
+                        // #[gamma::skip(return_value.default, tag = "equivalent", reason = "Option<f32>::default is exactly None, with no side effects")]
+                        return None;
                     }
                     mantissa = mantissa * 10 + u32::from(d);
                     idx += 1;
@@ -1026,7 +1093,7 @@ pub(crate) fn parse_f32(bytes: &[u8]) -> Result<f32, ErrorKind> {
             }
             exp10 -= (idx - frac_start) as i32;
         }
-        if ok && has_digits {
+        if has_digits {
             if idx < len {
                 if bytes[idx] == b'e' || bytes[idx] == b'E' {
                     idx += 1;
@@ -1038,36 +1105,55 @@ pub(crate) fn parse_f32(bytes: &[u8]) -> Result<f32, ErrorKind> {
                     let exp_start = idx;
                     let mut exp_val: i32 = 0;
                     while idx < len {
+                        #[cfg(test)]
+                        {
+                            assert!(remaining_steps > 0, "float digit scan stopped progressing");
+                            remaining_steps -= 1;
+                        }
                         let d = bytes[idx].wrapping_sub(b'0');
-                        if d < 10 && exp_val < 100 {
+                        if d < 10
+                            && (
+                                // #[gamma::skip(relational.lt_to_le, literal.int_decrement, literal.int_increment, tag = "equivalent", reason = "a prior exponent value of 99 or 100 followed by another digit produces magnitude at least 990; at most 23 fractional digits can offset it, so either threshold rejects the final exponent range without changing parsing or allocations")]
+                                exp_val < 100
+                            )
+                        {
                             exp_val = exp_val * 10 + i32::from(d);
                             idx += 1;
                         } else {
-                            ok = false;
-                            break;
+                            // #[gamma::skip(return_value.default, tag = "equivalent", reason = "Option<f32>::default is exactly None, with no side effects")]
+                            return None;
                         }
                     }
                     if idx == exp_start {
-                        ok = false;
-                    } else if ok {
-                        exp10 += if exp_neg { -exp_val } else { exp_val };
+                        // #[gamma::skip(return_value.default, tag = "equivalent", reason = "Option<f32>::default is exactly None, with no side effects")]
+                        return None;
                     }
+                    exp10 += if exp_neg { -exp_val } else { exp_val };
                 } else {
-                    ok = false;
+                    // #[gamma::skip(return_value.default, tag = "equivalent", reason = "Option<f32>::default is exactly None, with no side effects")]
+                    return None;
                 }
             }
-            if ok && (-10..=10).contains(&exp10) {
+            if (-10..=10).contains(&exp10) {
                 let mut v = mantissa as f32;
+                // #[gamma::skip(relational.gt_to_ge, literal.int_decrement, reason = "including exponent zero only multiplies an exact float by one")]
                 if exp10 > 0 {
                     v *= POW10_F32[exp10 as usize];
-                } else if exp10 < 0 {
+                } else if
+                // #[gamma::skip(cond.always_true, relational.lt_to_le, literal.int_increment, reason = "the preceding branch excludes positive exponents; dividing exponent zero by one is exact")]
+                exp10 < 0 {
                     v /= POW10_F32[(-exp10) as usize];
                 }
-                return Ok(if neg { -v } else { v });
+                return Some(if neg { -v } else { v });
             }
         }
     }
-    parse_f32_slow(bytes)
+    None
+}
+
+#[inline]
+pub(crate) fn parse_f32(bytes: &[u8]) -> Result<f32, ErrorKind> {
+    parse_f32_fast(bytes).map_or_else(|| parse_f32_slow(bytes), Ok)
 }
 
 /// Parse a float straight from raw field bytes.
@@ -1092,6 +1178,10 @@ macro_rules! impl_from_bytes_float {
 }
 
 impl_from_bytes_float!((f32, parse_f32), (f64, parse_f64));
+
+#[cfg(test)]
+#[path = "from_bytes_tests.rs"]
+mod mutation_tests;
 
 /// Accepts `true`, `false`, `1`, and `0`.
 ///

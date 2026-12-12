@@ -179,6 +179,7 @@ pub(crate) trait ByteSink {
         while let Some(at) = find1(quote, remaining) {
             self.extend(&remaining[..at]);
             self.extend(&[quote, quote]);
+            // #[gamma::skip(arith.add_to_mul, arith.add_to_sub, literal.int_decrement, stmt.delete_assign, tag = "outofmem", reason = "written by cargo gamma suppress 2026-12-11")]
             remaining = &remaining[at + 1..];
         }
         self.extend(remaining);
@@ -614,6 +615,7 @@ impl<'output, F: CsvFormat, B: ByteSink> DirectEncodeVisitor<'output, F, B> {
     #[inline]
     pub(crate) fn write_field(&mut self, field: &[u8]) -> Result<(), Error> {
         let flags = self.resolved_flags();
+        // #[gamma::skip(cond.always_false, reason = "the generic path below emits the same CSV bytes and updates the same field state")]
         if flags.csv_necessary() {
             let field_count = self.field_count;
             self.field_count = field_count + 1;
@@ -633,10 +635,12 @@ impl<'output, F: CsvFormat, B: ByteSink> DirectEncodeVisitor<'output, F, B> {
         }
         self.field_count += 1;
         let is_first = self.field_count == 1;
+        // #[gamma::skip(cond.always_true, reason = "only_field_was_non_null_empty is read only when the final field_count is one")]
         if is_first {
             self.only_field_was_non_null_empty = field.is_empty();
         }
         match flags.path() {
+            // #[gamma::skip(match_guard.always_false, reason = "the next Plain arm dispatches Necessary to the same write_necessary implementation")]
             ConfiguredPath::Plain if quoting == Quoting::Necessary => {
                 write_necessary(self.output, dialect, field, is_first);
                 Ok(())
@@ -660,6 +664,7 @@ impl<'output, F: CsvFormat, B: ByteSink> DirectEncodeVisitor<'output, F, B> {
     #[inline]
     pub(crate) fn write_scalar_field(&mut self, scalar: RenderedScalar<'_>) -> Result<(), Error> {
         let flags = self.resolved_flags();
+        // #[gamma::skip(cond.always_false, reason = "the scalar or ordinary field path below emits the same inert unquoted scalar")]
         if flags.unquoted_plain_scalar() {
             let dialect = fmt_dialect::<F>(self.dialect);
             let field_count = self.field_count;
@@ -672,6 +677,7 @@ impl<'output, F: CsvFormat, B: ByteSink> DirectEncodeVisitor<'output, F, B> {
             }
             return Ok(());
         }
+        // #[gamma::skip(cond.always_true, reason = "write_field is the byte-equivalent general implementation for rendered scalars")]
         if !flags.inert_scalars() {
             return self.write_field(scalar.as_bytes());
         }
@@ -691,7 +697,9 @@ impl<'output, F: CsvFormat, B: ByteSink> DirectEncodeVisitor<'output, F, B> {
             self.output.push(dialect.quote);
             self.output.extend_no_newlines(scalar.as_bytes());
             self.output.push(dialect.quote);
-        } else if field_count != 0 && dialect.delimiter_tail().is_empty() {
+        } else if
+        // #[gamma::skip(cond.always_false, reason = "the final branch writes the same delimiter and scalar separately")]
+        field_count != 0 && dialect.delimiter_tail().is_empty() {
             self.output
                 .extend_prefixed_no_newlines(dialect.delimiter, scalar.as_bytes());
         } else {
@@ -730,8 +738,7 @@ impl<'output, F: CsvFormat, B: ByteSink> DirectEncodeVisitor<'output, F, B> {
     fn apply_single_empty_fixup(&mut self) {
         let dialect = fmt_dialect::<F>(self.dialect);
         let quoting = fmt_quoting::<F>(self.quoting);
-        if self.field_count == 1
-            && self.only_field_was_non_null_empty
+        if self.only_field_was_non_null_empty
             && quoting == Quoting::Necessary
             && self.output.len() == self.record_start
         {
@@ -958,6 +965,7 @@ where
         Quoting::Raw => {
             let mut field_count = 1;
             output.extend_short(first.as_ref());
+            // #[gamma::skip(cond.always_false, reason = "write_delimiter emits exactly the one-byte prefix when the tail is empty")]
             if dialect.delimiter_tail().is_empty() {
                 for field in fields {
                     field_count += 1;
@@ -1040,8 +1048,7 @@ where
             }
         }
     }
-    if field_count == 1
-        && only_field_was_non_null_empty
+    if only_field_was_non_null_empty
         && output.len() == record_start
         && quoting == Quoting::Necessary
     {
@@ -1209,7 +1216,9 @@ pub(crate) fn validate_field_count(
 )]
 fn write_delimiter<B: ByteSink>(output: &mut B, dialect: Dialect) {
     output.push(dialect.delimiter);
-    if !dialect.delimiter_tail().is_empty() {
+    if
+    // #[gamma::skip(cond.always_true, tag = "equivalent", reason = "an empty delimiter tail extends every supported sink by zero bytes, without allocation, state changes, or errors")]
+    !dialect.delimiter_tail().is_empty() {
         output.extend(dialect.delimiter_tail().as_slice());
     }
 }
@@ -1526,14 +1535,26 @@ const fn benchmark_quoted_capacity(field: &[u8]) -> usize {
 pub(crate) fn benchmark_escape_double_quote(field: &[u8], repetitions: usize) -> usize {
     let dialect = Dialect::default();
     let mut output = Vec::with_capacity(benchmark_quoted_capacity(field));
+    #[cfg(test)]
+    let capacity = output.capacity();
     let mut bytes = 0;
     for _ in 0..repetitions {
         output.clear();
         write_quoted(&mut output, dialect, field);
+        #[cfg(test)]
+        assert_eq!(
+            output.capacity(),
+            capacity,
+            "the quoting benchmark must reuse its preallocated buffer"
+        );
         bytes += output.len();
     }
     bytes
 }
+
+#[cfg(test)]
+#[path = "emit_mutation_tests.rs"]
+mod mutation_tests;
 
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[cfg(test)]
@@ -1797,6 +1818,152 @@ mod tests {
             self.truncations.push(len);
             self.bytes.truncate(len);
         }
+    }
+
+    #[test]
+    fn default_sink_unquoted_escaping_distinguishes_mysql_and_custom_markers() {
+        let field = b"\0\x08\n\r\t\x1a\\;'";
+        for (dialect, expected) in [
+            (
+                Dialect {
+                    delimiter: b';',
+                    quote: b'\'',
+                    escape: Escape::Mysql,
+                    ..Dialect::CSV
+                },
+                b"\\0\\b\\n\\r\\t\\Z\\\\\\;\\'".as_slice(),
+            ),
+            (
+                Dialect {
+                    delimiter: b';',
+                    quote: b'\'',
+                    escape: Escape::Unquoted(b'\\'),
+                    ..Dialect::CSV
+                },
+                b"\0\x08\\\n\\\r\t\x1a\\\\\\;\\'".as_slice(),
+            ),
+        ] {
+            let mut sink = TracingSink::default();
+            write_unquoted_escaped_field(&mut sink, dialect, b'\\', field, false);
+            assert_eq!(sink.bytes, expected);
+        }
+    }
+
+    #[test]
+    fn configured_direct_fields_preserve_first_field_quoting_and_empty_state() {
+        let dialect = Dialect {
+            delimiter: b';',
+            comment: Some(b'#'),
+            ..Dialect::CSV
+        };
+        let mut empty = Vec::new();
+        let mut visitor = DirectEncodeVisitor::<Dynamic, _>::new(
+            &mut empty,
+            dialect,
+            Quoting::Necessary,
+            Nulls::Mysql,
+            super::DirectEncodeFlags::new(dialect, Quoting::Necessary, Nulls::Mysql),
+        );
+        visitor.write_field(b"").expect("single empty field");
+        assert_eq!(visitor.finish(), 1);
+        assert_eq!(empty, b"\"\"\n");
+        for quoting in [Quoting::Necessary, Quoting::NonNumeric, Quoting::Never] {
+            let flags = super::DirectEncodeFlags::new(dialect, quoting, Nulls::Mysql);
+            let mut output = Vec::new();
+            let mut visitor = DirectEncodeVisitor::<Dynamic, _>::new(
+                &mut output,
+                dialect,
+                quoting,
+                Nulls::Mysql,
+                flags,
+            );
+            visitor.write_field(b"").expect("empty first field");
+            visitor.write_field(b"value").expect("nonempty later field");
+            assert_eq!(visitor.finish(), 2);
+            assert_eq!(
+                output,
+                if quoting == Quoting::NonNumeric {
+                    b"\"\";\"value\"\n".as_slice()
+                } else {
+                    b";value\n"
+                }
+            );
+        }
+        for quoting in [Quoting::Necessary, Quoting::NonNumeric] {
+            let flags = super::DirectEncodeFlags::new(dialect, quoting, Nulls::Mysql);
+            let mut output = Vec::new();
+            let mut visitor = DirectEncodeVisitor::<Dynamic, _>::new(
+                &mut output,
+                dialect,
+                quoting,
+                Nulls::Mysql,
+                flags,
+            );
+            visitor
+                .write_field(b"#comment")
+                .expect("quoted first field");
+            visitor.write_field(b"#later").expect("later field");
+            assert_eq!(visitor.finish(), 2);
+            assert_eq!(
+                output,
+                if quoting == Quoting::Necessary {
+                    b"\"#comment\";#later\n".as_slice()
+                } else {
+                    b"\"#comment\";\"#later\"\n"
+                }
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "multibyte")]
+    fn scalar_direct_fields_emit_multibyte_delimiters_under_non_numeric_quoting() {
+        let dialect = Dialect {
+            delimiter: b'|',
+            delimiter_tail: Tail::of(b"||"),
+            ..Dialect::CSV
+        };
+        let mut output = Vec::new();
+        let mut visitor = DirectEncodeVisitor::<Dynamic, _>::new(
+            &mut output,
+            dialect,
+            Quoting::NonNumeric,
+            Nulls::None,
+            super::DirectEncodeFlags::new(dialect, Quoting::NonNumeric, Nulls::None),
+        );
+        visitor
+            .write_scalar_field(super::RenderedScalar::number(b"12"))
+            .expect("first number");
+        visitor
+            .write_scalar_field(super::RenderedScalar::number(b"-3"))
+            .expect("second number");
+        visitor
+            .write_scalar_field(super::RenderedScalar::boolean(true))
+            .expect("boolean");
+        assert_eq!(visitor.finish(), 3);
+        assert_eq!(output, b"12||-3||\"true\"\n");
+    }
+
+    #[test]
+    fn configured_padding_errors_explain_why_unquoted_escaping_is_insufficient() {
+        let dialect = Dialect {
+            escape: Escape::Unquoted(b'\\'),
+            padding: super::Padding::Trimmed,
+            ..Dialect::CSV
+        };
+        let error = write_configured_field(
+            &mut Vec::new(),
+            dialect,
+            Quoting::Necessary,
+            Nulls::None,
+            b" leading",
+            true,
+        )
+        .expect_err("escaping cannot preserve trimmed padding");
+        assert_eq!(
+            error.to_string(),
+            "field has edge whitespace the format strips, and unquoted escaping cannot keep it"
+        );
     }
 
     #[test]

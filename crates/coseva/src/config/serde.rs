@@ -181,3 +181,69 @@ impl<'de> ::serde::Deserialize<'de> for Recovery {
             .ok_or_else(|| ::serde::de::Error::custom("unknown CSV recovery switches"))
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serde_rejects_a_tail_on_nonbyte_record_endings_with_a_useful_error() {
+        for ending in [RecordEnding::Newline, RecordEnding::CrLf] {
+            let mut data = FormatData::from(FormatOptions::CSV);
+            data.record_ending = ending;
+            data.record_ending_tail = vec![b'|'];
+            let error = FormatOptions::try_from(data).expect_err("tail requires a byte ending");
+            assert_eq!(error.kind(), crate::ErrorKind::Configuration);
+            assert_eq!(
+                error.to_string(),
+                "only byte record endings can have a separator tail"
+            );
+        }
+    }
+
+    #[test]
+    fn emit_header_policy_survives_serde_and_invalid_recovery_is_an_error() {
+        for headers in [WriteHeaders::None, WriteHeaders::Auto] {
+            let original = EmitOptions::new().headers(headers);
+            let data = EmitData::from(original);
+            let rebuilt = EmitOptions::try_from(data).expect("valid emit settings");
+            assert_eq!(rebuilt.writes_headers(), original.writes_headers());
+        }
+        for input in ["null", "\"1\"", "-1", "256"] {
+            serde_json::from_str::<Recovery>(input).expect_err("not an unsigned byte");
+        }
+    }
+
+    #[test]
+    fn serialized_separator_lengths_are_checked_before_building_the_format() {
+        for len in [0, 5, 6] {
+            let mut data = FormatData::from(FormatOptions::CSV);
+            data.delimiter = vec![b'|'; len];
+            let error = FormatOptions::try_from(data).expect_err("invalid delimiter length");
+            assert_eq!(error.kind(), crate::ErrorKind::Configuration);
+            assert_eq!(
+                error.to_string(),
+                "separator length must be between one and four bytes"
+            );
+        }
+        let mut data = FormatData::from(FormatOptions::CSV);
+        data.record_ending = RecordEnding::Byte(b'<');
+        data.record_ending_tail = b"END>".to_vec();
+        let error = FormatOptions::try_from(data).expect_err("invalid record ending length");
+        assert_eq!(
+            error.to_string(),
+            "separator length must be between one and four bytes"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "multibyte")]
+    fn serialized_four_byte_separators_round_trip_at_the_length_limit() {
+        let format = FormatOptions::CSV
+            .delimiter_sequence(b"|abc")
+            .record_ending_sequence(b"<E>;");
+        let rebuilt = FormatOptions::try_from(FormatData::from(format)).expect("valid lengths");
+        assert_eq!(rebuilt, format);
+    }
+}

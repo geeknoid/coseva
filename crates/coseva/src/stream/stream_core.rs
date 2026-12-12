@@ -60,7 +60,7 @@ impl<F: CsvFormat> StreamCore<F> {
     pub(super) fn new(settings: ParserSettings) -> Self {
         let bom_resolved = settings.bom == ReadBom::Preserve;
         let core = Engine::from_config_windowed(b"", settings.clone());
-        let discovers_headers = core.has_headers() && !core.headers_settled();
+        let discovers_headers = !core.headers_settled();
         let headers_resolved = !discovers_headers;
         let eager =
             settings.dialect.comment.is_some() || settings.blank_records == BlankRecords::Skip;
@@ -85,7 +85,7 @@ impl<F: CsvFormat> StreamCore<F> {
         self.core = Engine::from_config_windowed(b"", self.settings.clone());
         self.consumed = 0;
         self.bom_resolved = self.settings.bom == ReadBom::Preserve;
-        self.discovers_headers = self.core.has_headers() && !self.core.headers_settled();
+        self.discovers_headers = !self.core.headers_settled();
         self.headers_resolved = !self.discovers_headers;
         self.filter_scanned_to = 0;
         self.filter_backoff = 0;
@@ -139,12 +139,9 @@ impl<F: CsvFormat> StreamCore<F> {
         if self.headers_resolved {
             return Ok(true);
         }
-        let discovering = !self.core.headers_settled();
         match self.core.headers_window(window, at_eof) {
             Ok(true) => {
-                if discovering {
-                    self.core.rebase_header_record(self.consumed);
-                }
+                self.core.rebase_header_record(self.consumed);
                 self.headers_resolved = true;
                 Ok(true)
             }
@@ -219,6 +216,7 @@ impl<F: CsvFormat> StreamCore<F> {
         Step: FnOnce(&mut Engine) -> Result<Advance, Error>,
     {
         self.check_failed()?;
+        // #[gamma::skip(logical.and_remove_left, reason = "step_headers only checks the already-checked failure and returns Ok(true) when BOM and headers are both resolved")]
         if (!self.bom_resolved || !self.headers_resolved) && !self.step_headers(window, at_eof)? {
             return Ok(Advance::NeedMore);
         }
@@ -369,7 +367,7 @@ impl<F> StreamCore<F> {
     /// Whether headers are settled (or disabled).
     #[inline]
     pub(super) fn headers_settled(&self) -> bool {
-        self.headers_resolved || !self.core.has_headers()
+        self.headers_resolved
     }
 
     /// Replace the header record without consuming input.
@@ -478,4 +476,55 @@ impl<F> StreamCore<F> {
 pub(super) fn rebase(mut error: Error, consumed: usize) -> Error {
     error.rebase_stream_window(consumed);
     error
+}
+
+#[cfg(all(test, feature = "std"))]
+#[path = "stream_core_tests.rs"]
+mod remediation_tests;
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+    use crate::config::{FormatOptions, Headers, ParseOptions};
+
+    #[test]
+    fn bom_resolution_never_rechecks_a_later_window() {
+        for policy in [ReadBom::Detect, ReadBom::Reject] {
+            for opening in [b"x".as_slice(), b"abc", b"\xef"] {
+                let settings = ParseOptions::new()
+                    .headers(Headers::None)
+                    .into_settings(FormatOptions::CSV.read_bom(policy))
+                    .expect("valid configuration");
+                let mut stream = StreamCore::<Dynamic>::new(settings);
+                assert!(stream.resolve_bom(opening, true).expect("opening content"));
+                assert!(stream.resolve_bom(BOM, true).expect("later BOM is content"));
+                assert_eq!(stream.core.byte_offset(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_literal_pushdown_advances_whole_records_without_losing_positions() {
+        let input = b"one\ntwo\nwanted\n";
+        let settings = ParseOptions::new()
+            .headers(Headers::None)
+            .into_settings(FormatOptions::CSV)
+            .expect("valid configuration");
+        let mut stream = StreamCore::<Dynamic>::new(settings);
+        let literal = Literal::new(b"wanted".to_vec());
+        stream.skip_to_candidate(input, &literal);
+        assert_eq!(stream.core.byte_offset(), 8);
+        assert!(matches!(
+            stream
+                .step_advance(input, true, true)
+                .expect("matching record"),
+            Advance::Record
+        ));
+        let mut line = stream.line(input);
+        let record = line.record().expect("record");
+        assert_eq!(record.get(0), Some(b"wanted".as_slice()));
+        assert_eq!(record.byte_range().start, 8);
+        assert_eq!(record.index(), 2);
+    }
 }

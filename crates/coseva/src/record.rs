@@ -62,6 +62,7 @@ pub struct Record<'record> {
 
 impl PartialEq for Record<'_> {
     fn eq(&self, other: &Self) -> bool {
+        // #[gamma::skip(range.exclusive_to_inclusive, reason = "equal field sequences have equal lengths; the added endpoint compares None with None")]
         self.iter().eq(other.iter())
             && (0..self.len()).all(|index| self.is_null(index) == other.is_null(index))
     }
@@ -478,6 +479,33 @@ mod tests {
             ParseOptions::new().headers(Headers::None),
         )
         .expect("valid options")
+    }
+
+    #[test]
+    fn concatenated_record_hashes_preserve_boundaries_between_identical_fields() {
+        #[derive(Default)]
+        struct Transcript(Vec<u8>);
+        impl Hasher for Transcript {
+            fn write(&mut self, bytes: &[u8]) {
+                self.0.extend_from_slice(bytes);
+            }
+            fn finish(&self) -> u64 {
+                0
+            }
+        }
+        let mut one_parser = unheaded_parser("x\n");
+        let mut one_line = one_parser.next_line().unwrap().unwrap();
+        let one = one_line.record().unwrap();
+        let mut two_parser = unheaded_parser("x,x\n");
+        let mut two_line = two_parser.next_line().unwrap().unwrap();
+        let two = two_line.record().unwrap();
+        let mut first = Transcript::default();
+        one.hash(&mut first);
+        two.hash(&mut first);
+        let mut second = Transcript::default();
+        two.hash(&mut second);
+        one.hash(&mut second);
+        assert_ne!(first.0, second.0);
     }
 
     #[test]

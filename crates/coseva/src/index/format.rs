@@ -10,6 +10,10 @@ use crate::error::{Error, ErrorKind, Location};
 use crate::stream::adapters::IoReader;
 use xxhash_rust::xxh3::{Xxh3 as FallbackXxh3, xxh3_128};
 
+#[cfg(test)]
+#[path = "format_tests.rs"]
+mod survivor_tests;
+
 pub(super) const MAGIC: &[u8; 8] = b"BCSVIDX2";
 /// The only index format version read or written; any other is rejected.
 ///
@@ -176,6 +180,7 @@ pub(super) fn index_io_parser<R: Read + Seek>(
     if len != source_len {
         return Err(Error::new(ErrorKind::SourceMismatch, Location::UNKNOWN));
     }
+    // #[gamma::skip(fallback.unwrap_or_to_default, literal.int_decrement, literal.int_increment, literal.int_to_one, literal.int_to_zero, reason = "these replacements keep capacity positive; IoReader handles refills and buffer growth independently of this initial allocation hint")]
     let buffer_capacity = usize::try_from(source_len).unwrap_or(4096).clamp(256, 4096);
     IoReader::with_options(
         source,
@@ -194,13 +199,25 @@ pub(super) fn entry_location(
     source_len: u64,
     record: usize,
 ) -> Result<Location, Error> {
+    entry_location_as::<usize>(offset, line, source_len, record)
+}
+
+pub(super) fn entry_location_as<Offset: TryFrom<u64>>(
+    offset: u64,
+    line: u64,
+    source_len: u64,
+    record: usize,
+) -> Result<Location, Error>
+where
+    usize: From<Offset>,
+{
     if offset >= source_len {
         return Err(Error::detailed(
             ErrorKind::InvalidIndex,
             RECORD_OFFSET_EXCEEDS_SOURCE,
         ));
     }
-    let byte = narrow::<usize>(offset, RECORD_OFFSET_NOT_USIZE)?;
+    let byte = usize::from(narrow::<Offset>(offset, RECORD_OFFSET_NOT_USIZE)?);
     Ok(Location {
         byte,
         line,
@@ -412,6 +429,7 @@ pub(super) fn encode_header(
     limits: Limits,
     count: u64,
 ) -> [u8; FIXED_HEADER_BYTES] {
+    // #[gamma::skip(literal.int_increment, reason = "the fixed fields cover and overwrite every output byte")]
     let mut output = [0; FIXED_HEADER_BYTES];
     let mut rest = output.as_mut_slice();
     for bytes in [
@@ -451,6 +469,15 @@ const DEFAULT_LIMITS_BYTES: [u8; 24] = {
 /// Decode the fixed index header.
 #[inline]
 pub(super) fn decode_header(header: &[u8; FIXED_HEADER_BYTES]) -> Result<IndexHeader, Error> {
+    decode_header_as::<usize>(header)
+}
+
+fn decode_header_as<Size: TryFrom<u64>>(
+    header: &[u8; FIXED_HEADER_BYTES],
+) -> Result<IndexHeader, Error>
+where
+    usize: From<Size>,
+{
     const SOURCE_LEN_OFF: usize = 12;
     const HASH_OFF: usize = 20;
     const FORMAT_OFF: usize = HASH_OFF + HASH_BYTES;
@@ -482,19 +509,24 @@ pub(super) fn decode_header(header: &[u8; FIXED_HEADER_BYTES]) -> Result<IndexHe
         header[SOURCE_LEN_OFF + 6],
         header[SOURCE_LEN_OFF + 7],
     ]);
+    // #[gamma::skip(literal.int_increment, reason = "copy_from_slice overwrites the complete source hash")]
     let mut source_hash = [0_u8; HASH_BYTES];
     source_hash.copy_from_slice(&header[HASH_OFF..FORMAT_OFF]);
+    // #[gamma::skip(range.exclusive_to_inclusive, expr.increment, reason = "the following limits field guarantees one extra byte is in bounds; a longer slice only misses the default shortcut, and the decoder consumes exactly FORMAT_BYTES")]
     let format_bytes = &header[FORMAT_OFF..LIMITS_OFF];
+    // #[gamma::skip(cond.always_false, reason = "the fallback decodes the same default format bytes; this branch only avoids decoding")]
     let format = if format_bytes == DEFAULT_CSV_FORMAT_BYTES.as_slice() {
         FormatOptions::CSV
     } else {
         decode_format_slice(format_bytes)?
     };
+    // #[gamma::skip(range.exclusive_to_inclusive, expr.increment, reason = "the following count field guarantees one extra byte is in bounds; the fallback consumes exactly the first three u64 limits")]
     let limits_bytes = &header[LIMITS_OFF..COUNT_OFF];
+    // #[gamma::skip(cond.always_false, reason = "the fallback decodes the same default limits bytes; this branch only avoids decoding")]
     let limits = if limits_bytes == DEFAULT_LIMITS_BYTES.as_slice() {
         Limits::DEFAULT
     } else {
-        decode_limits_slice(limits_bytes)?
+        decode_limits_slice::<Size>(limits_bytes)?
     };
     let count = u64::from_le_bytes([
         header[COUNT_OFF],
@@ -524,16 +556,23 @@ fn decode_format_slice(bytes: &[u8]) -> Result<FormatOptions, Error> {
 
 #[cold]
 #[inline(never)]
-fn decode_limits_slice(bytes: &[u8]) -> Result<Limits, Error> {
+fn decode_limits_slice<Size: TryFrom<u64>>(bytes: &[u8]) -> Result<Limits, Error>
+where
+    usize: From<Size>,
+{
     let mut cursor = Cursor::new(bytes);
-    decode_limits(&mut cursor)
+    decode_limits::<Size>(&mut cursor)
 }
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "both streaming hashers stay inline to avoid heap allocations during index I/O"
+#[cfg_attr(
+    target_arch = "x86_64",
+    expect(
+        clippy::large_enum_variant,
+        reason = "both streaming hashers stay inline to avoid heap allocations during index I/O"
+    )
 )]
 pub(super) enum Xxh3 {
+    #[cfg(target_arch = "x86_64")]
     Avx2(coseva_unsafe::xxh3::Avx2Xxh3),
     Fallback(FallbackXxh3),
 }
@@ -541,16 +580,18 @@ pub(super) enum Xxh3 {
 impl Xxh3 {
     #[inline]
     pub(super) fn new() -> Self {
+        #[cfg(target_arch = "x86_64")]
+        // #[gamma::skip(cond.always_false, reason = "both backends implement the same XXH3-128 digest; rejecting AVX2 changes only acceleration")]
         if coseva_unsafe::xxh3::avx2_xxh3_available() {
-            Self::Avx2(coseva_unsafe::xxh3::Avx2Xxh3::new())
-        } else {
-            Self::Fallback(FallbackXxh3::new())
+            return Self::Avx2(coseva_unsafe::xxh3::Avx2Xxh3::new());
         }
+        Self::Fallback(FallbackXxh3::new())
     }
 
     #[inline]
     pub(super) fn update(&mut self, data: &[u8]) {
         match self {
+            #[cfg(target_arch = "x86_64")]
             Self::Avx2(hasher) => hasher.update(data),
             Self::Fallback(hasher) => hasher.update(data),
         }
@@ -559,6 +600,7 @@ impl Xxh3 {
     #[inline]
     pub(super) fn digest128(&self) -> u128 {
         match self {
+            #[cfg(target_arch = "x86_64")]
             Self::Avx2(hasher) => match hasher.digest128_long() {
                 Ok(digest) => digest,
                 Err(short) => xxh3_128(short),
@@ -640,6 +682,7 @@ fn encode_format(format: FormatOptions) -> [u8; FORMAT_BYTES] {
         Syntax::Strict => [0, 0],
         Syntax::Compatible(rules) => [1, rules.bits()],
     };
+    // #[gamma::skip(literal.int_increment, reason = "the fixed options and both complete tail slots overwrite every byte")]
     let mut output = [0; FORMAT_BYTES];
     let (fixed, tails) = output.split_at_mut(17);
     fixed.copy_from_slice(&[
@@ -697,7 +740,9 @@ const DEFAULT_CSV_FORMAT_BYTES: [u8; FORMAT_BYTES] = {
 };
 
 fn decode_format(cursor: &mut Cursor<'_>) -> Result<FormatOptions, Error> {
+    // #[gamma::skip(expr.decrement, expr.increment, reason = "a different candidate length cannot equal the fixed-size default format; it only selects the complete fallback decoder")]
     if let Some(end) = cursor.location.checked_add(FORMAT_BYTES)
+        // #[gamma::skip(range.exclusive_to_inclusive, reason = "an extra candidate byte prevents the default shortcut; the fallback consumes the same complete format")]
         && cursor.bytes.get(cursor.location..end) == Some(DEFAULT_CSV_FORMAT_BYTES.as_slice())
     {
         cursor.location = end;
@@ -771,6 +816,7 @@ fn decode_format(cursor: &mut Cursor<'_>) -> Result<FormatOptions, Error> {
 
 fn decode_tail(cursor: &mut Cursor<'_>) -> Result<Tail, Error> {
     let len = cursor.byte()?;
+    // #[gamma::skip(literal.int_increment, reason = "copy_from_slice overwrites the entire tail before validation")]
     let mut bytes = [0; Tail::MAX];
     bytes.copy_from_slice(cursor.take(Tail::MAX)?);
     if bytes
@@ -825,10 +871,13 @@ fn decode_dialect(cursor: &mut Cursor<'_>) -> Result<Dialect, Error> {
     comment.map_or(Ok(dialect), |comment| dialect.with_comment(comment))
 }
 
-fn decode_limits(cursor: &mut Cursor<'_>) -> Result<Limits, Error> {
-    let max_record_bytes = narrow::<usize>(cursor.u64()?, RECORD_LIMIT_NOT_USIZE)?;
-    let max_field_bytes = narrow::<usize>(cursor.u64()?, FIELD_LIMIT_NOT_USIZE)?;
-    let max_fields = narrow::<usize>(cursor.u64()?, FIELD_COUNT_LIMIT_NOT_USIZE)?;
+fn decode_limits<Size: TryFrom<u64>>(cursor: &mut Cursor<'_>) -> Result<Limits, Error>
+where
+    usize: From<Size>,
+{
+    let max_record_bytes = usize::from(narrow::<Size>(cursor.u64()?, RECORD_LIMIT_NOT_USIZE)?);
+    let max_field_bytes = usize::from(narrow::<Size>(cursor.u64()?, FIELD_LIMIT_NOT_USIZE)?);
+    let max_fields = usize::from(narrow::<Size>(cursor.u64()?, FIELD_COUNT_LIMIT_NOT_USIZE)?);
     Ok(Limits::new(max_record_bytes, max_field_bytes, max_fields))
 }
 

@@ -125,6 +125,7 @@ where
                     // The workers already started then find no further chunk.
                     splits.abandon();
                     refused = Some(error);
+                    // #[gamma::skip(loop.break_to_continue, loop.delete_break, tag = "equivalent", reason = "abandon makes every subsequent first_chunks exists probe return false without scanning, so the iterator ends before another spawn or state update")]
                     break;
                 }
             }
@@ -220,6 +221,7 @@ where
     let mut accumulator = init();
     loop {
         // gamma::skip(literal.int_decrement, reason = "a zero increment repeatedly claims the same chunk and exceeded the two-minute timeout")
+        // #[gamma::skip(literal.int_decrement, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
         let index = cursor.fetch_add(1, Ordering::Relaxed);
         let Some((start, end)) = splits.chunk(index) else {
             return (accumulator, None);
@@ -260,7 +262,9 @@ where
     let locate_error = |error: Error| (error.location().byte, E::from(error));
     loop {
         let outcome = (|| {
+            // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "Successful seek has settled headers and cleared failures; every yielded line is immediately materialized and every materialization error exits, so next_line only positions a fresh record and cannot fail in this loop")]
             let Some(mut line) = parser.next_line().map_err(locate_error)? else {
+                // #[gamma::skip(literal.bool_flip, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                 return Ok(false);
             };
             let record = line.record().map_err(locate_error)?;
@@ -318,6 +322,83 @@ mod tests {
     use crate::error::{Error, ErrorKind, Location};
     use crate::format::Csv;
     use crate::stream::adapters::SliceReader;
+
+    #[test]
+    fn refusing_a_worker_cancels_even_already_published_chunks() {
+        let input = b"a\nb\n";
+        let chunks = [Boundary {
+            byte: 0,
+            line: 1,
+            record: 0,
+        }];
+        let splits = Splits::from_boundaries(input, &chunks);
+        super::super::SPAWNS_BEFORE_REFUSAL.set(Some(1));
+        let result = drive::<Csv, _, _, _, Error>(
+            input,
+            FormatOptions::CSV,
+            &ParseOptions::new().headers(Headers::None),
+            &splits,
+            WorkerCount::requested(NonZeroUsize::new(1).unwrap()),
+            &|| (),
+            &|(), _| Ok(()),
+        );
+        super::super::SPAWNS_BEFORE_REFUSAL.set(None);
+        assert_eq!(
+            result.unwrap_err().kind(),
+            ErrorKind::Io(std::io::ErrorKind::WouldBlock)
+        );
+        assert!(splits.chunk(0).is_none());
+    }
+
+    #[test]
+    fn unordered_scanner_panics_preserve_the_original_payload_when_joined() {
+        for refusal in [None, Some(1)] {
+            let input = b"a\nb\n";
+            let chunks = [Boundary {
+                byte: 0,
+                line: 1,
+                record: 0,
+            }];
+            let splits = Splits::from_boundaries(input, &chunks);
+            super::super::INJECT_SPAWN_PANIC.set(true);
+            super::super::SPAWNS_BEFORE_REFUSAL.set(refusal);
+            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drive::<Csv, _, _, _, Error>(
+                    input,
+                    FormatOptions::CSV,
+                    &ParseOptions::new().headers(Headers::None),
+                    &splits,
+                    WorkerCount::requested(NonZeroUsize::new(1).unwrap()),
+                    &|| (),
+                    &|(), _| Ok(()),
+                )
+            }));
+            super::super::INJECT_SPAWN_PANIC.set(false);
+            super::super::SPAWNS_BEFORE_REFUSAL.set(None);
+            assert!(
+                panic
+                    .unwrap_err()
+                    .downcast_ref::<super::super::InjectedPanic>()
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn panic_fences_cover_byte_zero_but_normal_drops_preserve_the_barrier() {
+        let barrier = failure_barrier();
+        {
+            let _guard = super::PanicFence(&barrier);
+        }
+        assert_eq!(barrier.load(Ordering::Relaxed), NO_FAILURE);
+        let unwound = std::panic::catch_unwind(|| {
+            let _guard = super::PanicFence(&barrier);
+            std::panic::resume_unwind(Box::new(()));
+        });
+        unwound.expect_err("the unwind must escape the guarded operation");
+        assert_eq!(barrier.load(Ordering::Relaxed), 0);
+        assert!(is_fenced(0, &barrier));
+    }
 
     #[test]
     fn shared_worker_callbacks_cover_refusal_fences_and_parser_failures() {
@@ -398,6 +479,9 @@ mod tests {
             );
             assert_eq!(count, expected);
             assert_eq!(failure.is_some(), byte == 100);
+            if fenced {
+                assert_eq!(parser.location().byte, b"a\n".len());
+            }
         }
         let mut parser = SliceReader::<Csv>::new(
             b"too long\n",

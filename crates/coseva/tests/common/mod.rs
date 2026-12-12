@@ -3,6 +3,8 @@
     reason = "each integration test binary uses a subset of helpers"
 )]
 
+pub(crate) mod differential;
+
 use std::io::{self, Cursor, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 

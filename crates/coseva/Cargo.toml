@@ -53,6 +53,7 @@ compact_str.workspace = true
 criterion.workspace = true
 csv-core.workspace = true
 gungraun.workspace = true
+loom.workspace = true
 macro_rules_attribute.workspace = true
 memmap2.workspace = true
 metabench.workspace = true
@@ -332,6 +333,10 @@ required-features = ["std"]
 [[test]]
 name = "differential"
 required-features = ["std"]
+
+[[test]]
+name = "differential_quoted"
+required-features = ["std", "test-util"]
 
 [[test]]
 name = "split_differential"

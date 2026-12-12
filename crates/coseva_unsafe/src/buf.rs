@@ -191,3 +191,7 @@ impl<const N: usize> fmt::Debug for WriteBuf<N> {
             .finish_non_exhaustive()
     }
 }
+
+#[cfg(test)]
+#[path = "buf_tests.rs"]
+mod focused_tests;

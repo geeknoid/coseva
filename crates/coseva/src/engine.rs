@@ -11,6 +11,10 @@ mod headers;
 mod limits;
 mod owned_parser;
 mod record_parser;
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[cfg(test)]
+#[path = "engine/remediation_tests.rs"]
+mod remediation_tests;
 mod scanner;
 
 #[cfg(any(
@@ -33,8 +37,8 @@ use coseva_unsafe::record::PlainMaskCache;
     )
 ))]
 use record_parser::try_parse_default_borrowed_record;
-#[cfg(test)]
-use record_parser::try_parse_default_quoted_prefix;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+use record_parser::try_parse_interior_record_structural_ascii;
 #[cfg(feature = "benchmarking")]
 pub(crate) use record_parser::{count_structurals_scalar, count_structurals_selected};
 #[cfg(any(
@@ -56,8 +60,7 @@ use record_parser::{
 };
 use record_parser::{
     try_parse_default_quoted_record, try_parse_default_record, try_parse_dialect_quoted_record,
-    try_parse_dialect_record, try_parse_interior_record_structural_ascii,
-    try_parse_named_dialect_record,
+    try_parse_dialect_record, try_parse_named_dialect_record,
 };
 use record_parser::{
     try_parse_default_quoted_record_structural_windowed, try_parse_default_record_windowed,
@@ -83,9 +86,9 @@ use crate::config::{
     BlankRecords, Dialect, Escape, FieldCount, Headers, Limits, Nulls, ParserSettings, ReadBom,
     RecordEnding, Syntax, Tail, Whitespace,
 };
-use crate::encoding::{
-    CsvDecode, CsvDecodeOwned, DecodeNew, DecodeSink, FusedFields, MappedRecord,
-};
+#[cfg(test)]
+use crate::encoding::FusedFields;
+use crate::encoding::{CsvDecode, CsvDecodeOwned, DecodeNew, DecodeSink, MappedRecord};
 use crate::error::{Error, ErrorKind, Location};
 use crate::filter::{ColumnKind, Predicate};
 use crate::format::{Csv, CsvFormat, Dynamic, FormatKind, Tsv};
@@ -136,10 +139,17 @@ pub(crate) const FILTER_BACKOFF: u32 = 16;
 /// The mark stripped from the start of a stream by [`ReadBom::Detect`].
 pub(crate) const BOM: &[u8] = b"\xEF\xBB\xBF";
 
+#[cfg(test)]
+std::thread_local! {
+    static PHYSICAL_LINE_SCAN_BYTES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
 #[inline]
 fn physical_line(input: &[u8], line_base: u64, line_origin: usize, byte: usize) -> u64 {
     let end = byte.min(input.len());
     let prefix = &input[line_origin.min(end)..end];
+    #[cfg(test)]
+    PHYSICAL_LINE_SCAN_BYTES.with(|count| count.set(count.get() + prefix.len()));
     line_base.saturating_add(count1(b'\n', prefix) as u64)
 }
 
@@ -220,6 +230,7 @@ fn plain_kernel(options: &ParserSettings) -> bool {
 ///
 /// Comma CSV is not listed: [`FormatKind::Csv`] selects its kernels.
 fn kernel_delimiter(dialect: Dialect) -> Option<u8> {
+    // #[gamma::skip(collection.reverse_array, reason = "contains tests membership, so reversing these distinct built-in dialects cannot change the selected delimiter")]
     [Dialect::TSV, Dialect::SEMICOLON, Dialect::PIPE]
         .contains(&dialect)
         .then_some(dialect.delimiter)
@@ -767,7 +778,21 @@ pub(crate) struct Engine {
         )
     )]
     borrowed_quotes: u8,
+    #[cfg_attr(
+        all(not(test), not(any(target_arch = "x86", target_arch = "x86_64"))),
+        expect(
+            dead_code,
+            reason = "only the x86 ASCII structural kernel reads this prediction"
+        )
+    )]
     ascii_structural_backoff: u8,
+    #[cfg_attr(
+        all(not(test), not(any(target_arch = "x86", target_arch = "x86_64"))),
+        expect(
+            dead_code,
+            reason = "only the x86 ASCII structural kernel reads this prediction"
+        )
+    )]
     ascii_structural_succeeded: bool,
     /// Records left to walk before the filter scan is probed again.
     filter_backoff: u32,

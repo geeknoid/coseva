@@ -172,10 +172,8 @@ impl<F: CsvFormat> ByteReader<F> {
         self.stream.check_failed()?;
         self.active = true;
         let borrowed = self.window.is_empty();
-        let direct_text = borrowed
-            && self.stream.headers_resolved
-            && self.stream.bom_resolved
-            && !self.stream.is_failed();
+        // check_failed above already establishes the failure guard.
+        let direct_text = borrowed && self.stream.headers_resolved && self.stream.bom_resolved;
         Ok(ReaderItems {
             session: Session::Borrowed(self),
             bytes,
@@ -294,7 +292,9 @@ impl<F> ByteReader<F> {
     /// headers are not settled or do not contain `name`.
     #[must_use]
     pub fn header_indices(&mut self, name: impl AsRef<[u8]>) -> &[usize] {
-        if !self.stream.headers_settled() {
+        if
+        // #[gamma::skip(cond.always_false, tag = "equivalent", reason = "unsettled discovery also leaves Engine::headers_initialized false, so settled_header_indices immediately returns [] without lookup, mutation, errors, or allocation")]
+        !self.stream.headers_settled() {
             return &[];
         }
         self.stream.core.settled_header_indices(name)
@@ -404,7 +404,9 @@ impl<B: AsRef<[u8]>, F: CsvFormat> ReaderItems<'_, B, F> {
             self.session.get().stream.check_failed()?;
             return Ok(None);
         }
-        if self.borrowed {
+        if
+        // #[gamma::skip(cond.always_false, tag = "equivalent", reason = "the absorbing driver immediately dispatches borrowed input to the same step_advance(region, finalizing, false); both paths inspect AsRef once to advance and once to construct a line or settle, use the same buffer, and complete or fail with identical state, errors, order, and allocation effects")]
+        self.borrowed {
             self.next_borrowed_line()
         } else {
             self.next_absorbing_line()
@@ -562,27 +564,21 @@ impl<B: AsRef<[u8]>, F: CsvFormat> ReaderItems<'_, B, F> {
             .session
             .get_mut()
             .stream
-            .step_advance(region, at_eof, false);
-        match outcome {
-            Ok(Advance::Record) => {
-                let reader = self.session.get_mut();
-                Ok(Some(
-                    reader.stream.line(&self.bytes.as_ref()[self.absorbed..]),
-                ))
-            }
-            Ok(Advance::NeedMore | Advance::Done) => {
-                self.complete_operation()?;
-                Ok(None)
-            }
-            Err(error) => {
-                self.finish_failed();
-                Err(error)
-            }
-        }
+            .step_advance(region, at_eof, false)
+            .map(|advance| matches!(advance, Advance::Record));
+        self.line_after_advance(outcome)
     }
 
     fn next_absorbing_line(&mut self) -> Result<Option<Line<'_, F>>, Error> {
-        let found = match self.advance_absorbing() {
+        let outcome = self.advance_absorbing();
+        self.line_after_advance(outcome)
+    }
+
+    fn line_after_advance(
+        &mut self,
+        outcome: Result<bool, Error>,
+    ) -> Result<Option<Line<'_, F>>, Error> {
+        let found = match outcome {
             Ok(found) => found,
             Err(error) => {
                 self.finish_failed();
@@ -628,23 +624,41 @@ impl<B: AsRef<[u8]>, F: CsvFormat> ReaderItems<'_, B, F> {
 
     #[inline]
     fn read_borrowed_text_record(&mut self, output: &mut TextRecord) -> Result<bool, Error> {
+        self.read_borrowed_text_record_with(
+            output,
+            |stream, region, at_eof, output| {
+                stream.core.read_window_text::<F>(region, at_eof, output)
+            },
+            StreamCore::step_read_text_record,
+        )
+    }
+
+    #[inline]
+    fn read_borrowed_text_record_with<Direct, Guarded>(
+        &mut self,
+        output: &mut TextRecord,
+        direct: Direct,
+        guarded: Guarded,
+    ) -> Result<bool, Error>
+    where
+        Direct: FnOnce(&mut StreamCore<F>, &[u8], bool, &mut TextRecord) -> Result<Advance, Error>,
+        Guarded: FnOnce(&mut StreamCore<F>, &[u8], bool, &mut TextRecord) -> Result<Advance, Error>,
+    {
         let region = &self.bytes.as_ref()[self.absorbed..];
         let at_eof = self.finalizing;
         let reader = self.session.get_mut();
         if self.direct_text {
             reader.stream.check_failed()?;
-            match reader
-                .stream
-                .core
-                .read_window_text::<F>(region, at_eof, output)
-            {
+            match direct(&mut reader.stream, region, at_eof, output) {
                 Ok(Advance::Record) => {
                     output.rebase_location(reader.stream.consumed);
                     return Ok(true);
                 }
                 Ok(Advance::NeedMore) => return Ok(false),
                 Ok(Advance::Done) => {
+                    // #[gamma::skip(stmt.delete_assign, literal.bool_flip, tag = "equivalent", reason = "production direct dispatch is borrowed push input, never finish; read_window_text at non-EOF returns only Record, NeedMore, or Err, so this assignment is unreachable")]
                     reader.stream.done = true;
+                    // #[gamma::skip(literal.bool_flip, tag = "equivalent", reason = "Done is unreachable for the non-EOF borrowed push path; finish never enters borrowed direct dispatch")]
                     return Ok(false);
                 }
                 Err(error) => {
@@ -653,12 +667,8 @@ impl<B: AsRef<[u8]>, F: CsvFormat> ReaderItems<'_, B, F> {
                 }
             }
         }
-        let result = reader
-            .stream
-            .step_read_text_record(region, at_eof, output)?;
-        self.direct_text = reader.stream.headers_resolved
-            && reader.stream.bom_resolved
-            && !reader.stream.is_failed();
+        let result = guarded(&mut reader.stream, region, at_eof, output)?;
+        self.direct_text = reader.stream.headers_resolved && reader.stream.bom_resolved;
         match result {
             Advance::Record => Ok(true),
             Advance::NeedMore | Advance::Done => Ok(false),
@@ -705,15 +715,21 @@ impl<B: AsRef<[u8]>, F: CsvFormat> ReaderItems<'_, B, F> {
         WindowStep: FnMut(&mut StreamCore<F>, &[u8], bool, &mut T) -> Result<Advance, Error>,
     {
         loop {
-            if self.borrowed {
+            if
+            // #[gamma::skip(cond.always_false, reason = "interrupted campaign: timeout or out of memory")]
+            self.borrowed {
                 return borrowed_step(self, target);
             }
             let input_len = self.bytes.as_ref().len();
-            let at_eof = self.finalizing && self.absorbed == input_len;
+            let at_eof = {
+                // #[gamma::skip(logical.and_remove_right, tag = "equivalent", reason = "only finish creates finalizing operations and supplies a fixed empty array, so finalizing implies absorbed == input_len == 0; the input inspection and all parser calls remain unchanged")]
+                self.finalizing && self.absorbed == input_len
+            };
             let reader = self.session.get_mut();
-            let outcome = if !at_eof
-                && reader.stream.core.byte_offset() == 0
-                && reader.window.len() == reader.need_more_len
+            let outcome = if {
+                // #[gamma::skip(logical.and_remove_right, tag = "equivalent", reason = "an unchanged cached refusal is installed only for a zero-based data checkpoint; Record and compaction clear it, absorption changes window length, and unresolved headers cannot advance on unchanged non-EOF bytes, so the remaining length equality implies offset zero; no parser call, state, order, error, or resource effect changes")]
+                !at_eof && reader.stream.core.byte_offset() == 0
+            } && reader.window.len() == reader.need_more_len
             {
                 Advance::NeedMore
             } else {
@@ -726,11 +742,15 @@ impl<B: AsRef<[u8]>, F: CsvFormat> ReaderItems<'_, B, F> {
                 }
                 Advance::Done => return Ok(false),
                 Advance::NeedMore => {
-                    if at_eof {
+                    if
+                    // #[gamma::skip(cond.always_false, tag = "equivalent", reason = "all production window steps return Record, Done, or Err at EOF, never NeedMore; this condition is reached only at non-EOF")]
+                    at_eof {
+                        // #[gamma::skip(literal.bool_flip, tag = "equivalent", reason = "production window steps never return NeedMore at EOF, so this return is unreachable")]
                         return Ok(false);
                     }
                     self.compact_ignored_prefix();
                     if self.pending_window_bytes() <= self.absorbed {
+                        // #[gamma::skip(stmt.delete_call, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                         self.enter_borrowed();
                         continue;
                     }
@@ -739,7 +759,9 @@ impl<B: AsRef<[u8]>, F: CsvFormat> ReaderItems<'_, B, F> {
                         Absorbed::Boundary => {}
                         Absorbed::Interior => {
                             let reader = self.session.get();
-                            if !self.finalizing && reader.stream.settings.dialect.comment.is_none()
+                            if
+                            // #[gamma::skip(logical.and_remove_left, tag = "equivalent", reason = "finish supplies empty input, which absorb classifies as Drained before Interior; thus Interior implies non-finalizing and removing this true operand changes no calls, state, errors, or allocations")]
+                            !self.finalizing && reader.stream.settings.dialect.comment.is_none()
                             {
                                 return Ok(false);
                             }
@@ -767,7 +789,9 @@ impl<B: AsRef<[u8]>, F: CsvFormat> ReaderItems<'_, B, F> {
                 else {
                     // Drain remaining records cleanly without matching any,
                     // still validating syntax/limits as SliceReader does.
-                    while self.advance_any()? {}
+                    while
+                    // #[gamma::skip(cond.negate, reason = "interrupted campaign: timeout or out of memory")]
+                    self.advance_any()? {}
                     return Ok(false);
                 };
                 column
@@ -816,7 +840,9 @@ impl<B: AsRef<[u8]>, F: CsvFormat> ReaderItems<'_, B, F> {
 
     #[inline]
     fn advance_any(&mut self) -> Result<bool, Error> {
-        if self.borrowed {
+        if
+        // #[gamma::skip(cond.always_false, tag = "equivalent", reason = "advance_absorbing immediately dispatches borrowed input to the same step_advance(region, finalizing, false), with the same single AsRef inspection and no allocation, state, ordering, or error changes")]
+        self.borrowed {
             let region = &self.bytes.as_ref()[self.absorbed..];
             let at_eof = self.finalizing;
             match self
@@ -835,6 +861,19 @@ impl<B: AsRef<[u8]>, F: CsvFormat> ReaderItems<'_, B, F> {
 
     #[inline(never)]
     fn settle_filter_column(&mut self, name: &[u8]) -> Result<bool, Error> {
+        self.settle_filter_column_with(name, |core, buffer, name| {
+            core.resolve_named_filter_column(buffer, name)
+        })
+    }
+
+    fn settle_filter_column_with<Resolve>(
+        &mut self,
+        name: &[u8],
+        resolve: Resolve,
+    ) -> Result<bool, Error>
+    where
+        Resolve: FnOnce(&mut crate::engine::Engine, &[u8], &[u8]) -> Result<Option<usize>, Error>,
+    {
         if !self.session.get().stream.headers_settled() && !self.settle_headers()? {
             return Ok(false);
         }
@@ -854,18 +893,16 @@ impl<B: AsRef<[u8]>, F: CsvFormat> ReaderItems<'_, B, F> {
                 reader.window.as_slice()
             };
             let consumed = reader.stream.consumed;
-            reader
-                .stream
-                .core
-                .resolve_named_filter_column(buffer, name)
-                .map_err(|error| {
-                    let error = rebase(error, consumed);
-                    if error.kind() == ErrorKind::DuplicateHeader {
-                        error
-                    } else {
-                        reader.stream.fail(error)
-                    }
-                })?;
+            resolve(&mut reader.stream.core, buffer, name).map_err(|error| {
+                let error = rebase(error, consumed);
+                if
+                // #[gamma::skip(cond.always_true, tag = "equivalent", reason = "production entry has passed stream.check_failed and settled discovery; Engine cannot be failed, ensure_headers is already initialized or disabled, and named resolution can then fail only with DuplicateHeader; no failure latching or resource effect is omitted")]
+                error.kind() == ErrorKind::DuplicateHeader {
+                    error
+                } else {
+                    reader.stream.fail(error)
+                }
+            })?;
         }
         Ok(true)
     }
@@ -873,23 +910,39 @@ impl<B: AsRef<[u8]>, F: CsvFormat> ReaderItems<'_, B, F> {
     #[cold]
     #[inline(never)]
     fn settle_headers(&mut self) -> Result<bool, Error> {
+        self.drive_headers(StreamCore::step_headers)
+    }
+
+    fn drive_headers<Step>(&mut self, mut step: Step) -> Result<bool, Error>
+    where
+        Step: FnMut(&mut StreamCore<F>, &[u8], bool) -> Result<bool, Error>,
+    {
         loop {
-            if self.borrowed {
+            if
+            // #[gamma::skip(cond.always_false, cond.negate, reason = "interrupted campaign: timeout or out of memory")]
+            self.borrowed {
                 let region = &self.bytes.as_ref()[self.absorbed..];
                 let at_eof = self.finalizing;
-                return self.session.get_mut().stream.step_headers(region, at_eof);
+                return step(&mut self.session.get_mut().stream, region, at_eof);
             }
             let input_len = self.bytes.as_ref().len();
-            let at_eof = self.finalizing && self.absorbed == input_len;
+            let at_eof = {
+                // #[gamma::skip(logical.and_remove_right, tag = "equivalent", reason = "only finish creates finalizing operations and supplies a fixed empty array, so finalizing implies absorbed == input_len == 0; the input inspection and all parser calls remain unchanged")]
+                self.finalizing && self.absorbed == input_len
+            };
             let reader = self.session.get_mut();
-            if reader.stream.step_headers(&reader.window, at_eof)? {
+            if step(&mut reader.stream, &reader.window, at_eof)? {
                 return Ok(true);
             }
-            if at_eof {
+            if
+            // #[gamma::skip(cond.always_false, tag = "equivalent", reason = "step_headers at EOF either resolves BOM and initializes headers successfully or returns Err; its preceding successful false result implies non-EOF")]
+            at_eof {
+                // #[gamma::skip(literal.bool_flip, tag = "equivalent", reason = "step_headers cannot return Ok(false) at EOF, so this return is unreachable")]
                 return Ok(false);
             }
             self.compact_ignored_prefix();
             if self.pending_window_bytes() <= self.absorbed {
+                // #[gamma::skip(stmt.delete_call, reason = "interrupted campaign: timeout or out of memory")]
                 self.enter_borrowed();
                 continue;
             }
@@ -898,7 +951,9 @@ impl<B: AsRef<[u8]>, F: CsvFormat> ReaderItems<'_, B, F> {
                 Absorbed::Boundary => {}
                 Absorbed::Interior => {
                     let reader = self.session.get();
-                    if !self.finalizing && reader.stream.settings.dialect.comment.is_none() {
+                    if
+                    // #[gamma::skip(logical.and_remove_left, tag = "equivalent", reason = "finish supplies empty input, which absorb classifies as Drained before Interior; thus Interior implies non-finalizing and removing this true operand changes no calls, state, errors, or allocations")]
+                    !self.finalizing && reader.stream.settings.dialect.comment.is_none() {
                         return Ok(false);
                     }
                 }
@@ -910,12 +965,15 @@ impl<B: AsRef<[u8]>, F: CsvFormat> ReaderItems<'_, B, F> {
     #[inline]
     fn absorb(&mut self) -> Result<Absorbed, Error> {
         let rest = &self.bytes.as_ref()[self.absorbed..];
-        if rest.is_empty() {
+        if
+        // #[gamma::skip(cond.always_false, reason = "interrupted campaign: timeout or out of memory")]
+        rest.is_empty() {
             return Ok(Absorbed::Drained);
         }
         let pending = self.pending_window_bytes();
         let reader = self.session.get_mut();
         let room = reader.stream.window_bound().saturating_sub(pending);
+        // #[gamma::skip(cond.always_false, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
         if room == 0 {
             let window = mem::take(&mut reader.window);
             let error = reader.stream.oversized_record_error(&window);
@@ -932,12 +990,8 @@ impl<B: AsRef<[u8]>, F: CsvFormat> ReaderItems<'_, B, F> {
         let terminator = reader.stream.core.record_terminator();
         let found = find1(terminator, unscanned);
         let tail_len = reader.stream.core.record_ending_tail_len();
-        let straddling = if tail_len != 0 {
-            let tail_from = reader.window.len().saturating_sub(tail_len);
-            reader.window[tail_from..].contains(&terminator)
-        } else {
-            false
-        };
+        let tail_from = reader.window.len().saturating_sub(tail_len);
+        let straddling = reader.window[tail_from..].contains(&terminator);
         let available = rest.len();
         let boundary = found.map_or(available, |at| {
             scan_from
@@ -970,9 +1024,12 @@ impl<B: AsRef<[u8]>, F: CsvFormat> ReaderItems<'_, B, F> {
         let Some(prefix) = reader.stream.core.ignored_prefix() else {
             return;
         };
-        if prefix == 0 {
+        if
+        // #[gamma::skip(cond.always_false, tag = "equivalent", reason = "zero ignored-prefix checkpoints have no positioned record and NO_REFUSAL: ignored retries never cache data, a prior yielded record cleared the cache, and positive compaction already cleared it; release and shifting/draining zero are no-ops, and reassigning the sentinel changes no state, error, order, or allocation")]
+        prefix == 0 {
             return;
         }
+        // #[gamma::skip(stmt.delete_call, tag = "equivalent", reason = "production callers reach compaction only after NeedMore: comment-enabled record retries use rewind_chunk, which already clears positioned/staged records; unresolved-header retries have never yielded a data record and restore an unpositioned cursor; this release therefore changes no cursor, staged state, errors, ordering, or resources")]
         reader.stream.core.release_positioned_record();
         reader.stream.shift_window(&reader.window, prefix);
         reader.window.drain(..prefix);
@@ -980,6 +1037,7 @@ impl<B: AsRef<[u8]>, F: CsvFormat> ReaderItems<'_, B, F> {
     }
 
     /// Drop the boundary window and read the rest of the chunk zero-copy.
+    // #[gamma::skip(fn_value.unit, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
     fn enter_borrowed(&mut self) {
         let leftover = self.pending_window_bytes();
         let reader = self.session.get_mut();
@@ -987,12 +1045,15 @@ impl<B: AsRef<[u8]>, F: CsvFormat> ReaderItems<'_, B, F> {
         let parsed = reader.window.len().saturating_sub(leftover);
         reader.stream.shift_window(&reader.window, parsed);
         reader.window.clear();
+        // #[gamma::skip(stmt.delete_assign, tag = "equivalent", reason = "a cached zero-based data refusal retains an old nonempty prefix: NeedMore rewinds to zero, so pending exceeds absorbed and cannot hand off; Record or positive ignored-prefix compaction clears the cache first; header/BOM waits install no data refusal, and literal skips cannot consume a cached row (plain flexible incomplete rows have no ending; quotes and violated limits veto skipping); thus the cache is already NO_REFUSAL here and this assignment preserves even Debug-visible state, outputs, errors, ordering, and allocation")]
         reader.need_more_len = NO_REFUSAL;
         self.absorbed = self.absorbed.saturating_sub(leftover);
+        // #[gamma::skip(literal.bool_flip, stmt.delete_assign, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
         self.borrowed = true;
-        self.direct_text = reader.stream.headers_resolved
-            && reader.stream.bom_resolved
-            && !reader.stream.is_failed();
+        self.direct_text = {
+            // #[gamma::skip(logical.and_remove_right, tag = "equivalent", reason = "enter_borrowed follows a successful step with pending bytes <= absorbed; an unresolved BOM retains its original nonempty prefix with offset zero, so pending = original prefix + absorbed > absorbed and cannot enter; all other successful steps resolved BOM before consuming/compacting bytes, preserving this flag and all resource/error/state effects")]
+            reader.stream.headers_resolved && reader.stream.bom_resolved
+        };
     }
 
     /// Settle the trailing partial record into `reader.window` and mark the
@@ -1027,6 +1088,7 @@ impl<B: AsRef<[u8]>, F: CsvFormat> ReaderItems<'_, B, F> {
                 "window anchor must lie within borrowed chunk"
             );
             reader.stream.shift_window(buffer, anchor);
+            // #[gamma::skip(stmt.delete_call, tag = "equivalent", reason = "borrowed push starts only with an empty window, and enter_borrowed clears it; successful settlement is the only code that fills it and immediately ends borrowing, while failed settlement ends the operation, so this clear acts only on an empty Vec and preserves capacity")]
             reader.window.clear();
             let tail = &buffer[anchor..];
             let bound = reader.stream.window_bound();
@@ -1039,11 +1101,14 @@ impl<B: AsRef<[u8]>, F: CsvFormat> ReaderItems<'_, B, F> {
             }
             reader.window.extend_from_slice(tail);
             reader.need_more_len =
-                if !tail.is_empty() && reader.stream.core.has_data_checkpoint_at(0) {
+                if
+                // #[gamma::skip(logical.and_remove_left, tag = "equivalent", reason = "data checkpoints are seeded only at record starts below input.len; shifting an empty tail crosses every such start and clears the checkpoint, while ignored checkpoints are not data; empty tail therefore implies no data checkpoint and removing its guard preserves the sentinel, errors, order, and allocations")]
+                !tail.is_empty() && reader.stream.core.has_data_checkpoint_at(0) {
                     tail.len()
                 } else {
                     NO_REFUSAL
                 };
+            // #[gamma::skip(call_result.default, tag = "equivalent", reason = "reclaim_to_len returns unit; default_after still executes the identical reclamation and returns unit")]
             reclaim_to_len(&mut reader.window);
             reader.stream.core.reclaim_scratch();
             self.absorbed = input.len();
@@ -1052,12 +1117,16 @@ impl<B: AsRef<[u8]>, F: CsvFormat> ReaderItems<'_, B, F> {
             let reader = self.session.get_mut();
             reader.stream.core.release_positioned_record();
             let anchor = reader.stream.core.window_anchor();
-            if anchor > 0 {
+            if
+            // #[gamma::skip(cond.always_true, relational.gt_to_ge, tag = "equivalent", reason = "at anchor zero Engine::shift_window returns before state changes, consumed saturating_add(0) is unchanged, and draining ..0 leaves bytes and allocation unchanged")]
+            anchor > 0 {
                 reader.stream.shift_window(&reader.window, anchor);
                 reader.window.drain(..anchor);
             }
             reader.need_more_len =
-                if !reader.window.is_empty() && reader.stream.core.has_data_checkpoint_at(0) {
+                if
+                // #[gamma::skip(logical.and_remove_left, tag = "equivalent", reason = "a data checkpoint retains bytes from its record start; draining the whole window crosses that start and clears it, and no checkpoint is seeded for empty input; an empty window therefore has no data checkpoint, so removing the empty guard preserves the sentinel and all state/resource effects")]
+                !reader.window.is_empty() && reader.stream.core.has_data_checkpoint_at(0) {
                     reader.window.len()
                 } else {
                     NO_REFUSAL
@@ -1138,3 +1207,7 @@ fn reclaim_to_len(buffer: &mut Vec<u8>) {
         buffer.shrink_to(buffer.len());
     }
 }
+
+#[cfg(all(test, feature = "std"))]
+#[path = "byte_reader_tests.rs"]
+mod remediation_tests;

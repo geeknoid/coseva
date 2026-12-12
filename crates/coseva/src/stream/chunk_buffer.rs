@@ -26,6 +26,7 @@ impl<'m> ChunkBuffer<'m> {
     /// Append a slice of committed record bytes into the pooled buffer.
     #[inline]
     pub(super) fn put_slice(&mut self, data: &[u8]) {
+        // #[gamma::skip(cond.always_false, tag = "equivalent", reason = "zero bytes never require reserve; BytesBuf::put_slice on an empty slice copies and advances zero bytes without allocating or changing buffer state")]
         if data.is_empty() {
             return;
         }
@@ -60,6 +61,24 @@ impl<'m> ChunkBuffer<'m> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn sufficient_capacity_does_not_reserve_an_additional_chunk_at_or_below_the_boundary() {
+        let memory = bytesbuf::mem::testing::TransparentMemory::new();
+        for additional in [b"b".as_slice(), b"bcd"] {
+            let mut buf = ChunkBuffer::new(&memory, NonZeroUsize::new(4).unwrap());
+            buf.put_slice(b"a");
+            let remaining = buf.bytes.remaining_capacity();
+            assert_eq!(remaining, 3);
+            buf.put_slice(additional);
+            assert_eq!(buf.bytes.remaining_capacity(), remaining - additional.len());
+            assert_eq!(
+                buf.take_all().unwrap().to_vec(),
+                [b"a".as_slice(), additional].concat()
+            );
+        }
+    }
 
     #[cfg(feature = "std")]
     #[test]

@@ -22,6 +22,43 @@ use std::io::BufRead;
 #[cfg(feature = "parallel")]
 use std::thread;
 
+#[cfg(test)]
+#[path = "csv_index_tests.rs"]
+mod survivor_tests;
+
+#[cfg(test)]
+std::thread_local! {
+    static INDEX_PARSED_ROWS: core::cell::Cell<usize> = const {
+        core::cell::Cell::new(0)
+    };
+    static INDEX_PARSER_WORK: core::cell::Cell<(usize, usize)> = const {
+        core::cell::Cell::new((0, 0))
+    };
+    static INDEX_OFFSET_ADDITIONS: core::cell::Cell<usize> = const {
+        core::cell::Cell::new(0)
+    };
+    static INDEX_PLAIN_SCANS: core::cell::Cell<usize> = const {
+        core::cell::Cell::new(0)
+    };
+    static INDEX_HEAP_READ_CAPACITY: core::cell::Cell<Option<usize>> = const {
+        core::cell::Cell::new(None)
+    };
+}
+
+#[cfg(test)]
+fn record_index_parsed_row() {
+    INDEX_PARSED_ROWS.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(test)]
+fn check_index_progress<T: Copy + Ord>(previous: &mut Option<T>, current: T) {
+    assert!(
+        previous.is_none_or(|before| current > before),
+        "each continued index scan must consume input"
+    );
+    *previous = Some(current);
+}
+
 /// Largest entry count that an eager index load pre-sizes its tables for.
 ///
 /// The entry count in an index header is untrusted. Pre-sizing to an untrusted
@@ -49,8 +86,15 @@ fn visit_io_positions<R: Read>(
     reader: &mut IoReader<R>,
     mut visit: impl FnMut(usize, u64) -> Result<(), Error>,
 ) -> Result<(), Error> {
+    #[cfg(test)]
+    let mut previous = None;
     while let Some(line) = reader.next_line()? {
         let (start, physical) = line.locate()?;
+        #[cfg(test)]
+        {
+            check_index_progress(&mut previous, start);
+            record_index_parsed_row();
+        }
         visit(start, physical)?;
     }
     Ok(())
@@ -640,8 +684,15 @@ impl CsvIndex {
     ///
     /// Returns an I/O error if the complete index cannot be written.
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), Error> {
-        let (replacement, mut file) = Replacement::begin(path.as_ref())?;
-        self.save_to(&mut file)?;
+        Self::save_with(path.as_ref(), |file| self.save_to(file))
+    }
+
+    fn save_with(
+        path: &Path,
+        write: impl FnOnce(&mut File) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let (replacement, mut file) = Replacement::begin(path)?;
+        write(&mut file)?;
         replacement.commit(&file)
     }
 
@@ -805,22 +856,29 @@ impl CsvIndex {
         reader.rewind()?;
         if file_len > 4096 {
             let mut buf_reader = BufReader::with_capacity(16 * 1024, reader);
-            Self::decode_buffered(&mut buf_reader, file_len, trust)
+            #[cfg(test)]
+            INDEX_HEAP_READ_CAPACITY.set(Some(buf_reader.capacity()));
+            Self::decode_buffered::<usize>(&mut buf_reader, file_len, trust)
         } else {
             let mut buf_reader = StackBufReader::new(reader);
-            Self::decode_buffered(&mut buf_reader, file_len, trust)
+            #[cfg(test)]
+            INDEX_HEAP_READ_CAPACITY.set(None);
+            Self::decode_buffered::<usize>(&mut buf_reader, file_len, trust)
         }
     }
 
-    fn decode_buffered(
+    fn decode_buffered<Count: TryFrom<u64>>(
         buf_reader: &mut impl BufRead,
         file_len: u64,
         trust: Trust,
-    ) -> Result<Self, Error> {
+    ) -> Result<Self, Error>
+    where
+        usize: From<Count>,
+    {
         let mut scan = IndexScan::begin(buf_reader, file_len)?;
         let header = *scan.header();
         let limits = trust.limits(&header)?;
-        let count = narrow::<usize>(header.count, RECORD_COUNT_NOT_USIZE)?;
+        let count = usize::from(narrow::<Count>(header.count, RECORD_COUNT_NOT_USIZE)?);
         // The count is untrusted and has been checked only against the index
         // file's *logical* length, which a sparse file can inflate far beyond
         // the bytes it actually stores. Pre-sizing to the full count would let
@@ -831,7 +889,10 @@ impl CsvIndex {
         let headers = widen(count.div_ceil(BLOCK_RECORDS) * BLOCK_HEADER_BYTES);
         let stored = scan.layout().blocks_len.saturating_sub(headers);
         let entry_bytes = usize::try_from(stored)
-            .unwrap_or(usize::MAX)
+            .unwrap_or(
+                // #[gamma::skip(expr.decrement, tag = "equivalent", reason = "both usize::MAX and MAX-1 exceed the at-most-16-MiB eager entry cap applied immediately afterward on supported 32/64-bit targets")]
+                usize::MAX,
+            )
             .min(reserve.saturating_mul(MAX_ENTRY_BYTES));
         let mut positions = PositionsBuilder::with_capacity(reserve, entry_bytes);
         scan.checked_blocks(|header, entries, records, widths| {
@@ -875,8 +936,16 @@ fn parallel_index_threshold() -> usize {
 // One thread gains nothing from the parallel builder: it still pays for the
 // boundary pass and the chunk merge, so a single CPU builds serially.
 #[cfg(feature = "parallel")]
-fn should_build_parallel(source_len: usize, format: FormatOptions, threads: usize) -> bool {
-    threads > 1 && source_len >= parallel_index_threshold() && parallel_index_supported(format)
+fn parallel_threads(
+    source_len: usize,
+    format: FormatOptions,
+    available: impl FnOnce() -> usize,
+) -> Option<usize> {
+    if source_len < parallel_index_threshold() || !parallel_index_supported(format) {
+        return None;
+    }
+    let threads = available();
+    (threads > 1).then_some(threads)
 }
 
 /// Build the record positions and the source digest.
@@ -885,13 +954,12 @@ fn build_positions(
     options: IndexOptions,
 ) -> Result<(Positions, [u8; HASH_BYTES]), Error> {
     #[cfg(feature = "parallel")]
-    if source.len() >= parallel_index_threshold() && parallel_index_supported(options.format) {
-        let threads = thread::available_parallelism()
+    if let Some(threads) = parallel_threads(source.len(), options.format, || {
+        thread::available_parallelism()
             .unwrap_or(NonZeroUsize::MIN)
-            .get();
-        if should_build_parallel(source.len(), options.format, threads) {
-            return build_positions_parallel(source, options, threads);
-        }
+            .get()
+    }) {
+        return build_positions_parallel(source, options, threads);
     }
 
     let positions = build_positions_serial(source, options)?;
@@ -911,10 +979,6 @@ fn fast_plain_index_quote(options: IndexOptions) -> Option<u8> {
         || format.syntax != crate::config::Syntax::Strict
         || format.skip_initial_space
         || format.nulls != crate::config::Nulls::None
-        || format.dialect.comment.is_some()
-        || format.dialect.escape != crate::config::Escape::DoubleQuote
-        || format.dialect.record_ending != crate::config::RecordEnding::Newline
-        || format.dialect.multibyte()
     {
         return None;
     }
@@ -928,8 +992,16 @@ fn fast_plain_index_quote(options: IndexOptions) -> Option<u8> {
 }
 
 fn build_positions_serial(source: &[u8], options: IndexOptions) -> Result<Positions, Error> {
+    build_positions_serial_with_bound(source, options, coseva_unsafe::span::Span::MAX_OFFSET)
+}
+
+fn build_positions_serial_with_bound(
+    source: &[u8],
+    options: IndexOptions,
+    max_offset: usize,
+) -> Result<Positions, Error> {
     if let Some(quote) = fast_plain_index_quote(options)
-        && source.len() <= coseva_unsafe::span::Span::MAX_OFFSET
+        && source.len() <= max_offset
         && !source.starts_with(b"\xEF\xBB\xBF")
     {
         return build_positions_serial_fast(source, options, quote);
@@ -942,8 +1014,13 @@ fn build_positions_serial(source: &[u8], options: IndexOptions) -> Result<Positi
             .limits(options.limits),
     )?;
     let mut positions = positions_for(build_entry_estimate(source, options.format), source.len());
-    while let Some(line) = reader.next_line()? {
+    while let Some(line) =
+        // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "unheaded flexible readers start unfailed; each prior line was located successfully or the loop returned, so advance only positions and all record errors occur in locate")]
+        reader.next_line()?
+    {
         let (start, physical) = line.locate()?;
+        #[cfg(test)]
+        record_index_parsed_row();
         positions.push(widen(start), physical);
     }
     Ok(positions.finish())
@@ -960,9 +1037,17 @@ fn build_positions_serial_fast(
     let mut pos = 0_usize;
     let mut line = 1_u64;
     let mut record = 0_u64;
+    // #[gamma::skip(literal.int_increment, reason = "the scanner overwrites every element in the returned written-entry prefix before it is read")]
     let mut batch = [0_u64; BLOCK_RECORDS];
 
+    #[cfg(test)]
+    let mut previous = None;
     while pos < source.len() {
+        #[cfg(test)]
+        {
+            check_index_progress(&mut previous, pos);
+            INDEX_PLAIN_SCANS.set(INDEX_PLAIN_SCANS.get() + 1);
+        }
         let (written, next_pos) = coseva_unsafe::search::scan_plain_record_starts(
             source,
             pos,
@@ -977,7 +1062,9 @@ fn build_positions_serial_fast(
             pos = next_pos;
             continue;
         }
-        if written > 0 {
+        if
+        // #[gamma::skip(cond.always_true, relational.gt_to_ge, tag = "equivalent", reason = "at zero the batch loop is empty, the scanner leaves next_pos equal to pos, and adding zero to record changes no state, allocation or parser work")]
+        written > 0 {
             for &offset in &batch[..written] {
                 positions.push(offset, line);
                 line += 1;
@@ -989,28 +1076,51 @@ fn build_positions_serial_fast(
             }
         }
         if pos >= source.len() {
+            // #[gamma::skip(loop.break_to_continue, tag = "equivalent", reason = "pos is at EOF, so continue immediately fails the enclosing pos < source.len condition without another scan")]
             break;
         }
         let parser = match &mut reader {
             Some(parser) => parser,
-            slot => slot.insert(SliceReader::with_options(
-                source,
-                options.format,
-                ParseOptions::new()
-                    .headers(Headers::None)
-                    .limits(options.limits),
-            )?),
+            slot => {
+                #[cfg(test)]
+                INDEX_PARSER_WORK.with(|work| {
+                    let (builds, seeks) = work.get();
+                    work.set((builds + 1, seeks));
+                });
+                slot.insert(
+                    // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "the only production caller proves a default-limits plain dialect, valid settings and absence of an initial BOM before entering this helper")]
+                    SliceReader::with_options(
+                        source,
+                        options.format,
+                        ParseOptions::new()
+                            .headers(Headers::None)
+                            .limits(options.limits),
+                    )?,
+                )
+            }
         };
+        #[cfg(test)]
+        INDEX_PARSER_WORK.with(|work| {
+            let (builds, seeks) = work.get();
+            work.set((builds, seeks + 1));
+        });
+        // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "the scanner supplies a bounded byte offset and field zero; this unheaded flexible reader has no fallible header or width discovery")]
         parser.seek(Location {
             byte: pos,
             line,
             record,
             field: 0,
         })?;
-        let Some(row) = parser.next_line()? else {
+        let Some(row) =
+            // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "successful unheaded flexible seek resets failure and positioning; record validation happens in the immediately following locate")]
+            parser.next_line()?
+        else {
+            // #[gamma::skip(loop.break_to_continue, tag = "equivalent", reason = "a fresh boundary-seeked reader returns None only at source EOF, where the enclosing pos < source.len condition already exits")]
             break;
         };
         let (start, physical) = row.locate()?;
+        #[cfg(test)]
+        record_index_parsed_row();
         positions.push(widen(start), physical);
         let loc = parser.location();
         pos = loc.byte;
@@ -1113,33 +1223,46 @@ impl<W: Write> StreamPositionSink for EntryWriter<'_, W> {
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "keep chunked SIMD scanning, one-shot small-input fast path, and exact IoReader handoff together"
-)]
 fn visit_stream_positions_fast<R: Read, S: StreamPositionSink>(
-    mut source: R,
+    source: R,
     options: IndexOptions,
     quote: u8,
     sink: &mut S,
 ) -> Result<(u64, [u8; HASH_BYTES]), Error> {
+    visit_stream_positions_with_offset::<usize, _, _>(source, options, quote, sink)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "keep chunked SIMD scanning, one-shot small-input fast path, and exact IoReader handoff together"
+)]
+fn visit_stream_positions_with_offset<Offset: TryFrom<u64>, R: Read, S: StreamPositionSink>(
+    mut source: R,
+    options: IndexOptions,
+    quote: u8,
+    sink: &mut S,
+) -> Result<(u64, [u8; HASH_BYTES]), Error>
+where
+    usize: From<Offset>,
+{
     const CHUNK_BYTES: usize = 1536;
     const PLAIN_FRAME_MAX: usize = 4 * 1024;
     options.format.validate()?;
 
+    // #[gamma::skip(literal.int_increment, reason = "only the valid-byte prefix is inspected, and reads or copy_within overwrite every byte in that prefix")]
     let mut buf = [0u8; CHUNK_BYTES];
     let mut valid = 0usize;
     let mut eof = fill_stream_chunk(&mut source, &mut buf, &mut valid)?;
+    // #[gamma::skip(literal.int_increment, reason = "the scanner overwrites every element in the returned written-entry prefix before it is read")]
     let mut batch = [0_u64; BLOCK_RECORDS];
 
     if eof {
         let slice = &buf[..valid];
         let digest = hash_bytes(slice);
         let total_len = widen(valid);
-        if slice.is_empty() {
-            return Ok((0, digest));
-        }
         if slice.starts_with(b"\xEF\xBB\xBF") {
+            #[cfg(test)]
+            INDEX_PARSER_WORK.with(|work| work.set((work.get().0 + 1, work.get().1)));
             let mut reader = SliceReader::with_options(
                 slice,
                 options.format,
@@ -1147,8 +1270,13 @@ fn visit_stream_positions_fast<R: Read, S: StreamPositionSink>(
                     .headers(Headers::None)
                     .limits(options.limits),
             )?;
-            while let Some(row) = reader.next_line()? {
+            while let Some(row) =
+                // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "BOM rejection was checked by construction; unheaded flexible advancement has no untouched prior row because every yielded row is located before continuing")]
+                reader.next_line()?
+            {
                 let (start, physical) = row.locate()?;
+                #[cfg(test)]
+                record_index_parsed_row();
                 sink.push_row(widen(start), physical)?;
             }
             return Ok((total_len, digest));
@@ -1156,11 +1284,19 @@ fn visit_stream_positions_fast<R: Read, S: StreamPositionSink>(
         let mut pos = 0usize;
         let mut line = 1u64;
         let mut record = 0u64;
+        #[cfg(test)]
+        let mut previous = None;
         while pos < slice.len() {
+            #[cfg(test)]
+            {
+                check_index_progress(&mut previous, pos);
+                INDEX_PLAIN_SCANS.set(INDEX_PLAIN_SCANS.get() + 1);
+            }
             let (written, next_pos) = coseva_unsafe::search::scan_plain_record_starts(
                 slice,
                 pos,
                 quote,
+                // #[gamma::skip(expr.decrement, expr.increment, tag = "equivalent", reason = "the input slice fits the 1536-byte fixed buffer, so frame limits 4095, 4096, and 4097 cannot change any scan result, work, or allocation")]
                 PLAIN_FRAME_MAX,
                 &mut batch,
             );
@@ -1171,7 +1307,9 @@ fn visit_stream_positions_fast<R: Read, S: StreamPositionSink>(
                 pos = next_pos;
                 continue;
             }
-            if written > 0 {
+            if
+            // #[gamma::skip(cond.always_true, relational.gt_to_ge, tag = "equivalent", reason = "at zero the batch loop is empty, next_pos equals pos, and record increases by zero; no sink, allocation or parser work changes")]
+            written > 0 {
                 for &offset in &batch[..written] {
                     sink.push_row(offset, line)?;
                     line += 1;
@@ -1180,8 +1318,12 @@ fn visit_stream_positions_fast<R: Read, S: StreamPositionSink>(
                 pos = next_pos;
             }
             if pos >= slice.len() {
+                // #[gamma::skip(loop.break_to_continue, tag = "equivalent", reason = "continue immediately fails pos < slice.len without another scan, allocation, source read or sink call")]
                 break;
             }
+            #[cfg(test)]
+            INDEX_PARSER_WORK.with(|work| work.set((work.get().0 + 1, work.get().1)));
+            // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "the format was validated, production callers proved default limits, BOM is preserved, and the scanner supplies a bounded field-zero location")]
             let mut parser = SliceReader::<Dynamic>::build_at(
                 slice,
                 options.format.read_bom(ReadBom::Preserve),
@@ -1195,8 +1337,13 @@ fn visit_stream_positions_fast<R: Read, S: StreamPositionSink>(
                     field: 0,
                 },
             )?;
-            while let Some(row) = parser.next_line()? {
+            while let Some(row) =
+                // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "the fresh unheaded flexible reader and each successfully located previous row leave advance with no fallible settlement or header work")]
+                parser.next_line()?
+            {
                 let (start, physical) = row.locate()?;
+                #[cfg(test)]
+                record_index_parsed_row();
                 sink.push_row(widen(start), physical)?;
             }
             break;
@@ -1212,12 +1359,19 @@ fn visit_stream_positions_fast<R: Read, S: StreamPositionSink>(
     let mut line = 1u64;
     let mut record = 0u64;
 
+    #[cfg(test)]
+    let mut previous_base = None;
     loop {
+        #[cfg(test)]
+        check_index_progress(&mut previous_base, base_offset);
         if base_offset == 0 && buf[..valid].starts_with(b"\xEF\xBB\xBF") {
             let prefixed = PrefixedReader {
                 prefix: &buf[..valid],
                 rest: source,
             };
+            #[cfg(test)]
+            INDEX_PARSER_WORK.with(|work| work.set((work.get().0 + 1, work.get().1)));
+            // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "the format was validated and production fast-path callers proved default limits; IoReader checks a rejected BOM during reading, not construction")]
             let mut reader = IoReader::with_options(
                 prefixed,
                 options.format,
@@ -1241,13 +1395,23 @@ fn visit_stream_positions_fast<R: Read, S: StreamPositionSink>(
                 .map_or(0, |nl| nl + 1)
         };
         let mut cursor = 0usize;
-        if safe_end > 0 {
+        if
+        // #[gamma::skip(cond.always_true, relational.gt_to_ge, tag = "equivalent", reason = "when safe_end is zero, the body only forms an empty slice and the cursor < safe_end loop performs no work; no source read, sink call, allocation, or parser work changes")]
+        safe_end > 0 {
             let scan_slice = &buf[..safe_end];
+            #[cfg(test)]
+            let mut previous = None;
             while cursor < safe_end {
+                #[cfg(test)]
+                {
+                    check_index_progress(&mut previous, cursor);
+                    INDEX_PLAIN_SCANS.set(INDEX_PLAIN_SCANS.get() + 1);
+                }
                 let (written, next_pos) = coseva_unsafe::search::scan_plain_record_starts(
                     scan_slice,
                     cursor,
                     quote,
+                    // #[gamma::skip(expr.decrement, expr.increment, tag = "equivalent", reason = "scan_slice fits the 1536-byte fixed buffer, so frame limits 4095, 4096, and 4097 cannot change any scan result, work, or allocation")]
                     PLAIN_FRAME_MAX,
                     &mut batch,
                 );
@@ -1255,6 +1419,8 @@ fn visit_stream_positions_fast<R: Read, S: StreamPositionSink>(
                     if base_offset != 0 {
                         for entry in &mut batch {
                             *entry += base_offset;
+                            #[cfg(test)]
+                            INDEX_OFFSET_ADDITIONS.with(|count| count.set(count.get() + 1));
                         }
                     }
                     sink.push_plain_block(&batch, line)?;
@@ -1263,7 +1429,9 @@ fn visit_stream_positions_fast<R: Read, S: StreamPositionSink>(
                     cursor = next_pos;
                     continue;
                 }
-                if written > 0 {
+                if
+                // #[gamma::skip(cond.always_true, relational.gt_to_ge, tag = "equivalent", reason = "at zero the empty batch makes no sink calls, next_pos equals cursor, and record increases by zero; no resource or parser work changes")]
+                written > 0 {
                     for &rel in &batch[..written] {
                         sink.push_row(base_offset + rel, line)?;
                         line += 1;
@@ -1271,24 +1439,28 @@ fn visit_stream_positions_fast<R: Read, S: StreamPositionSink>(
                     record += written as u64;
                     cursor = next_pos;
                 }
-                if cursor < safe_end {
+                if
+                // #[gamma::skip(cond.always_true, relational.lt_to_le, tag = "equivalent", reason = "the scanner bounds cursor by safe_end; at equality the next while condition already exits without another iteration, so taking this break changes no source reads, sink calls, allocations, or parser work")]
+                cursor < safe_end {
                     break;
                 }
             }
         }
 
         if cursor < safe_end || (safe_end == 0 && !eof) {
-            let handoff_byte =
-                narrow::<usize>(base_offset + widen(cursor), RECORD_OFFSET_NOT_USIZE)?;
-            let format = if handoff_byte == 0 {
-                options.format
-            } else {
-                options.format.read_bom(ReadBom::Preserve)
-            };
+            let handoff_byte = usize::from(narrow::<Offset>(
+                base_offset + widen(cursor),
+                RECORD_OFFSET_NOT_USIZE,
+            )?);
+            // Any initial BOM already took the dedicated handoff above.
+            let format = options.format.read_bom(ReadBom::Preserve);
             let prefixed = PrefixedReader {
                 prefix: &buf[cursor..valid],
                 rest: source,
             };
+            #[cfg(test)]
+            INDEX_PARSER_WORK.with(|work| work.set((work.get().0 + 1, work.get().1)));
+            // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "the validated format with preserved BOM and default production fast-path limits always constructs; actual I/O and parse failures occur when visiting positions")]
             let mut reader = IoReader::with_options(
                 prefixed,
                 format,
@@ -1296,12 +1468,16 @@ fn visit_stream_positions_fast<R: Read, S: StreamPositionSink>(
                     .headers(Headers::None)
                     .limits(options.limits),
             )?;
+            // #[gamma::skip(cond.always_true, tag = "equivalent", reason = "at handoff byte zero line/record are 1/0, and resetting the fresh unheaded BOM-preserving reader to that same start changes no state, allocations or I/O")]
             if handoff_byte != 0 {
                 reader.set_start_location(Location {
                     byte: handoff_byte,
                     line,
                     record,
-                    field: 0,
+                    field: {
+                        // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "set_start_location resets only byte, line and record; field is ignored by reset_stream_position")]
+                        0
+                    },
                 });
             }
             visit_io_positions(&mut reader, |start, physical| {
@@ -1337,6 +1513,25 @@ std::thread_local! {
     static LAST_PARALLEL_WORKERS: Cell<usize> = const { Cell::new(0) };
     static LAST_PARALLEL_SPAWNED: Cell<usize> = const { Cell::new(0) };
     static LAST_PARALLEL_DECODED: Cell<usize> = const { Cell::new(0) };
+    static LAST_PARALLEL_EDGE_CAPACITY: Cell<usize> = const { Cell::new(0) };
+    static TEST_INDEX_SCANNER_PANIC: Cell<bool> = const { Cell::new(false) };
+    static TEST_REQUIRE_SCANNER_WORK: Cell<bool> = const { Cell::new(false) };
+    #[cfg(feature = "benchmarking")]
+    static LAST_BENCHMARK_PIECES: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(all(test, feature = "parallel"))]
+#[derive(Debug)]
+struct InjectedIndexPanic;
+
+#[cfg(feature = "parallel")]
+fn abandon_index_scan(splits: &Splits<'_>) {
+    splits.abandon();
+}
+
+#[cfg(all(test, feature = "parallel", feature = "benchmarking"))]
+pub(crate) fn benchmark_work_for_testing() -> (usize, usize) {
+    (LAST_PARALLEL_SPAWNED.get(), LAST_BENCHMARK_PIECES.get())
 }
 
 /// Positions that a worker collected for one chunk.
@@ -1408,7 +1603,10 @@ fn worker_share(source_len: usize, splits: &Splits<'_>, threads: usize) -> Worke
     let start = splits.start();
     let chunks = splits.most_chunks();
     let (reached_byte, reached_record) = splits.reached();
-    let numbered = usize::try_from(reached_record.saturating_sub(start.record)).unwrap_or(0);
+    let numbered = usize::try_from(reached_record.saturating_sub(start.record)).unwrap_or(
+        // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "numbered records cannot exceed the source byte count represented by usize, so this conversion fallback is unreachable")]
+        0,
+    );
     let record_len = reached_byte
         .saturating_sub(start.byte)
         .checked_div(numbered)
@@ -1490,6 +1688,16 @@ fn build_positions_parallel(
     options: IndexOptions,
     threads: usize,
 ) -> Result<(Positions, [u8; HASH_BYTES]), Error> {
+    build_positions_parallel_checked(source, options, threads, |_| {})
+}
+
+#[cfg(feature = "parallel")]
+fn build_positions_parallel_checked(
+    source: &[u8],
+    options: IndexOptions,
+    threads: usize,
+    on_refusal: impl FnOnce(&Splits<'_>),
+) -> Result<(Positions, [u8; HASH_BYTES]), Error> {
     #[cfg(test)]
     LAST_PARALLEL_REQUESTED_THREADS.set(threads);
     let start = Boundary::from(index_parser(source, options)?.location());
@@ -1510,7 +1718,37 @@ fn build_positions_parallel(
     let skew = TEST_BOUNDARY_RECORD_SKEW.with(Cell::get);
 
     let (mut workers, source_hash) = thread::scope(|scope| {
-        let scanner = spawn_worker(scope, || splits.scan())?;
+        #[cfg(test)]
+        let scanner_panic = TEST_INDEX_SCANNER_PANIC.replace(false);
+        #[cfg(test)]
+        let (scan_done, scanner_result) = if TEST_REQUIRE_SCANNER_WORK.replace(false) {
+            let (send, receive) = std::sync::mpsc::channel();
+            (Some(send), Some(receive))
+        } else {
+            (None, None)
+        };
+        let scan_splits = &splits;
+        let scanner = spawn_worker(scope, move || {
+            #[cfg(test)]
+            if scanner_panic {
+                std::panic::panic_any(InjectedIndexPanic);
+            }
+            scan_splits.scan();
+            #[cfg(test)]
+            if let Some(done) = scan_done {
+                done.send(scan_splits.reached().0).unwrap();
+            }
+        })?;
+        #[cfg(test)]
+        if let Some(result) = scanner_result {
+            assert_eq!(
+                result
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .unwrap(),
+                source.len(),
+                "the dedicated scanner must complete the actual summary work"
+            );
+        }
         let mut handles = Vec::new();
         let mut refused = None;
         for _ in splits.first_chunks(threads.max(1)) {
@@ -1525,8 +1763,11 @@ fn build_positions_parallel(
                 Ok(handle) => handles.push(handle),
                 Err(error) => {
                     // The workers already started then find no further chunk.
-                    splits.abandon();
+                    // #[gamma::skip(call_result.default, tag = "equivalent", reason = "abandon_index_scan returns unit; replacing only its result preserves the actual abandonment")]
+                    abandon_index_scan(splits);
+                    on_refusal(splits);
                     refused = Some(error);
+                    // #[gamma::skip(loop.break_to_continue, loop.delete_break, tag = "equivalent", reason = "abandon makes every subsequent first_chunks iterator predicate false before any further spawn, parse or source work")]
                     break;
                 }
             }
@@ -1546,17 +1787,20 @@ fn build_positions_parallel(
         LAST_PARALLEL_CHUNKS.set(splits.chunk_count());
         LAST_PARALLEL_WORKERS.set(workers.len());
         CHUNKS_PARSED.set(workers.iter().map(|worker| worker.parsed).sum());
+        LAST_PARALLEL_EDGE_CAPACITY.set(workers.iter().map(|worker| worker.edges.capacity()).sum());
     }
 
     let mut earliest: Option<(usize, Error)> = Option::default();
     for worker in &mut workers {
         if let Some((_, error)) = worker.failure.take() {
+            // #[gamma::skip(call_result.default, reason = "keep_earliest_failure returns unit; replacing only its result preserves its mutation of earliest")]
             keep_earliest_failure(&mut earliest, error);
         }
     }
     if let Some((_, error)) = earliest {
         return Err(error);
     }
+    // #[gamma::skip(expr.increment, tag = "equivalent", reason = "only entry_bytes is read; that field depends solely on the reached sample, not the source_len or threads arguments, and neither increment can overflow on a successful build")]
     let entry_bytes = worker_share(source.len(), &splits, threads).entry_bytes;
     let (positions, decoded) = stitch_positions(&workers, entry_bytes);
     #[cfg(test)]
@@ -1626,6 +1870,7 @@ pub(crate) fn benchmark_stitch_input(
     chunks: usize,
 ) -> Result<BenchmarkStitch, Error> {
     let options = IndexOptions::default();
+    // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "benchmark options are fixed valid defaults with BOM detection; parser construction performs no record parsing")]
     let start = Boundary::from(index_parser(source, options)?.location());
     let splits = Splits::new(source, options.format.dialect, start, chunks);
     splits.scan();
@@ -1635,14 +1880,20 @@ pub(crate) fn benchmark_stitch_input(
         &splits,
         &AtomicUsize::new(0),
         &failure_barrier(),
+        // #[gamma::skip(literal.int_decrement, tag = "equivalent", reason = "index_chunks uses threads only for worker_share, which clamps both zero and one to one worker")]
         1,
     );
     if let Some((_, error)) = worker.failure.take() {
         return Err(error);
     }
+    #[cfg(test)]
+    LAST_BENCHMARK_PIECES.set(worker.pieces.len());
     Ok(BenchmarkStitch {
         workers: vec![worker],
-        entry_bytes: worker_share(source.len(), &splits, 1).entry_bytes,
+        entry_bytes: {
+            // #[gamma::skip(expr.increment, literal.int_decrement, literal.int_increment, tag = "equivalent", reason = "only entry_bytes is used; it depends solely on the reached byte/record sample, not source_len or the worker count")]
+            worker_share(source.len(), &splits, 1).entry_bytes
+        },
     })
 }
 
@@ -1686,11 +1937,13 @@ fn index_chunks(
         Ok(parser) => parser,
         Err(error) => {
             fence(barrier, error.location().byte);
+            // #[gamma::skip(call_result.default, reason = "the helper returns unit and still records the failure before its result is replaced")]
             keep_earliest_failure(&mut worker.failure, error);
             return worker;
         }
     };
     loop {
+        // #[gamma::skip(literal.int_decrement, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
         let index = next.fetch_add(1, Ordering::Relaxed);
         let Some((start, end)) = splits.chunk(index) else {
             return worker;
@@ -1737,6 +1990,7 @@ fn index_chunks(
             Err(error) => {
                 worker.truncate(head, blocks);
                 fence(barrier, error.location().byte);
+                // #[gamma::skip(call_result.default, reason = "the helper returns unit and still records the failure before its result is replaced")]
                 keep_earliest_failure(&mut worker.failure, error);
             }
         }
@@ -1756,10 +2010,15 @@ fn locate_chunk(
     lead: usize,
     worker: &mut WorkerPositions,
 ) -> Result<bool, Error> {
+    // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "all callers supply an actual split boundary within the parser slice, field zero, and unheaded flexible settings with no discovery to fail")]
     parser.seek(start.into())?;
     let mut lead = lead;
     while parser.byte_offset() < end {
-        let Some(line) = parser.next_line()? else {
+        let Some(line) =
+            // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "the boundary seek reset failure state, headers are settled, and every preceding line was located successfully or this function returned")]
+            parser.next_line()?
+        else {
+            // #[gamma::skip(loop.break_to_continue, tag = "equivalent", reason = "loop entry is before a bounded chunk end; with no comments, preserved blanks and settled headers, positioning cannot return EOF before that end")]
             break;
         };
         let (start, physical) = line.locate()?;
@@ -1831,6 +2090,7 @@ const MIN_ESTIMATED_RECORD_BYTES: usize = 8;
 /// and shrinking.
 fn build_entry_estimate(source: &[u8], format: FormatOptions) -> usize {
     if source.len() < BUILD_ESTIMATE_THRESHOLD {
+        // #[gamma::skip(return_value.default, reason = "the default usize is exactly the existing zero return")]
         return 0;
     }
     let terminator = format.dialect.record_ending.byte();
@@ -1838,7 +2098,8 @@ fn build_entry_estimate(source: &[u8], format: FormatOptions) -> usize {
     if !source.ends_with(&[terminator]) {
         endings = endings.saturating_add(1);
     }
-    if endings == 0 || source.len() / endings < MIN_ESTIMATED_RECORD_BYTES {
+    if source.len() / endings < MIN_ESTIMATED_RECORD_BYTES {
+        // #[gamma::skip(return_value.default, reason = "the default usize is exactly the existing zero return")]
         return 0;
     }
     endings
@@ -1851,6 +2112,7 @@ fn eager_reserve(count: usize) -> usize {
 /// A builder sized for `records` records spread evenly over `source_len`
 /// bytes.
 fn positions_for(records: usize, source_len: usize) -> PositionsBuilder {
+    // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "division fails only for zero records, which reserves zero entries; fallback lengths zero and one also select the same one-byte delta width")]
     let record_len = source_len.checked_div(records).unwrap_or(0);
     let entries = records - records.div_ceil(BLOCK_RECORDS);
     PositionsBuilder::with_capacity(
@@ -1927,7 +2189,7 @@ mod tests {
             let source = record.repeat(200);
             let options = IndexOptions::new().format(format);
             let expected = build_positions_serial(&source, options).unwrap();
-            assert!(!super::should_build_parallel(usize::MAX, format, 4));
+            assert_eq!(super::parallel_threads(usize::MAX, format, || 4), None);
             let built = CsvIndex::build(&source, options).unwrap();
             assert_eq!(built.positions, expected, "{format:?}");
             assert_eq!(built.source_hash, hash_bytes(&source));
@@ -2421,17 +2683,27 @@ mod tests {
             super::PARALLEL_INDEX_THRESHOLD_BYTES
         );
         super::TEST_PARALLEL_INDEX_THRESHOLD.with(|threshold| threshold.set(Some(17)));
-        assert!(!super::should_build_parallel(16, FormatOptions::CSV, 2));
-        assert!(super::should_build_parallel(17, FormatOptions::CSV, 2));
-        assert!(
-            !super::should_build_parallel(17, FormatOptions::CSV, 1),
-            "a single CPU must build serially"
+        assert_eq!(
+            super::parallel_threads(16, FormatOptions::CSV, || panic!(
+                "small inputs do not query CPUs"
+            )),
+            None
         );
-        assert!(!super::should_build_parallel(
-            18,
-            FormatOptions::CSV.comment(Some(b'#')),
-            2
-        ));
+        assert_eq!(
+            super::parallel_threads(17, FormatOptions::CSV, || 2),
+            Some(2)
+        );
+        assert_eq!(
+            super::parallel_threads(18, FormatOptions::CSV, || 2),
+            Some(2)
+        );
+        assert_eq!(super::parallel_threads(17, FormatOptions::CSV, || 1), None);
+        assert_eq!(
+            super::parallel_threads(18, FormatOptions::CSV.comment(Some(b'#')), || panic!(
+                "unsupported formats do not query CPUs"
+            )),
+            None
+        );
         super::TEST_PARALLEL_INDEX_THRESHOLD.with(|threshold| threshold.set(None));
     }
 

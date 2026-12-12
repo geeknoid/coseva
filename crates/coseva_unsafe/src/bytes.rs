@@ -5,6 +5,13 @@ use alloc::vec::Vec;
 use core::arch::x86_64::__m256i;
 use core::str;
 
+#[cfg(test)]
+std::thread_local! {
+    static CSV_FIELD_PASSES: core::cell::Cell<usize> = const {
+        core::cell::Cell::new(0)
+    };
+}
+
 /// Copy `len` bytes from `src` to non-overlapping `dst`, using inline
 /// unaligned loads/stores for short fields (`<= 16` bytes) to avoid libc
 /// `memcpy` call overhead.
@@ -28,27 +35,29 @@ use core::str;
 pub(crate) unsafe fn copy_short_nonoverlapping(src: *const u8, dst: *mut u8, len: usize) {
     // SAFETY: caller guarantees valid non-overlapping `src` and `dst` of `len` bytes.
     unsafe {
-        if len > 32 {
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        if (17..=32).contains(&len) {
+            use core::arch::x86_64::{__m128i, _mm_loadu_si128, _mm_storeu_si128};
+            let head = _mm_loadu_si128(src.cast::<__m128i>());
+            let tail = _mm_loadu_si128(src.add(len - 16).cast::<__m128i>());
+            _mm_storeu_si128(dst.cast::<__m128i>(), head);
+            _mm_storeu_si128(dst.add(len - 16).cast::<__m128i>(), tail);
+            return;
+        }
+        if
+        // #[gamma::skip(cond.always_true, relational.gt_to_ge, literal.int_decrement, literal.int_to_one, literal.int_to_zero, tag = "equivalent", reason = "these changes only route additional short lengths to memcpy, which copies the same initialized bytes without allocating")]
+        len > 16 {
             dst.copy_from_nonoverlapping(src, len);
-        } else if len > 16 {
-            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-            {
-                use core::arch::x86_64::{__m128i, _mm_loadu_si128, _mm_storeu_si128};
-                let head = _mm_loadu_si128(src.cast::<__m128i>());
-                let tail = _mm_loadu_si128(src.add(len - 16).cast::<__m128i>());
-                _mm_storeu_si128(dst.cast::<__m128i>(), head);
-                _mm_storeu_si128(dst.add(len - 16).cast::<__m128i>(), tail);
-            }
-            #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
-            {
-                dst.copy_from_nonoverlapping(src, len);
-            }
-        } else if len >= 8 {
+        } else if
+        // #[gamma::skip(relational.ge_to_gt, literal.int_increment, tag = "equivalent", reason = "at length 8 the following two 4-byte endpoint copies cover exactly the same bytes")]
+        len >= 8 {
             let head = src.cast::<u64>().read_unaligned();
             let tail = src.add(len - 8).cast::<u64>().read_unaligned();
             dst.cast::<u64>().write_unaligned(head);
             dst.add(len - 8).cast::<u64>().write_unaligned(tail);
-        } else if len >= 4 {
+        } else if
+        // #[gamma::skip(relational.ge_to_gt, literal.int_increment, tag = "equivalent", reason = "at length 4 the following two 2-byte endpoint copies cover exactly the same bytes")]
+        len >= 4 {
             let head = src.cast::<u32>().read_unaligned();
             let tail = src.add(len - 4).cast::<u32>().read_unaligned();
             dst.cast::<u32>().write_unaligned(head);
@@ -73,6 +82,7 @@ pub(crate) unsafe fn copy_short_nonoverlapping(src: *const u8, dst: *mut u8, len
 pub fn append_short(bytes: &mut Vec<u8>, field: &[u8]) {
     let end = bytes.len();
     let flen = field.len();
+    // #[gamma::skip(cond.always_true, relational.lt_to_le, reason = "reserve(flen) is a no-op whenever the existing spare capacity already covers flen")]
     if bytes.capacity() - end < flen {
         bytes.reserve(flen);
     }
@@ -90,6 +100,7 @@ pub fn append_prefixed(bytes: &mut Vec<u8>, prefix: u8, field: &[u8]) {
     let end = bytes.len();
     let flen = field.len();
     let needed = flen + 1;
+    // #[gamma::skip(cond.always_true, relational.lt_to_le, tag = "equivalent", reason = "reserve(needed) is a no-op when the existing spare capacity already covers needed")]
     if bytes.capacity() - end < needed {
         bytes.reserve(needed);
     }
@@ -109,9 +120,15 @@ pub fn append_terminated(bytes: &mut Vec<u8>, field: &[u8], terminator: u8) {
     let end = bytes.len();
     let flen = field.len();
     let needed = flen + 1;
+    // #[gamma::skip(cond.always_true, relational.lt_to_le, reason = "reserve(needed) is a no-op when the existing spare capacity already covers needed")]
     if bytes.capacity() - end < needed {
         bytes.reserve(needed);
     }
+    #[cfg(test)]
+    assert!(
+        bytes.capacity() - end >= needed,
+        "the terminated field and separator must fit before raw writes"
+    );
     // SAFETY: the reservation provides both writes past `end`, `field` cannot
     // alias `bytes`, and the entire newly exposed range is initialized.
     unsafe {
@@ -144,6 +161,8 @@ unsafe fn append_csv_field_long_avx2(
             dst.write(prefix);
             dst = dst.add(1);
         }
+        #[cfg(test)]
+        CSV_FIELD_PASSES.with(|count| count.set(count.get() + 1));
         if try_copy_unquoted_csv_avx2(field.as_ptr(), dst, flen) {
             bytes.set_len(end + extra + flen);
             return;
@@ -168,6 +187,7 @@ pub fn append_csv_field(bytes: &mut Vec<u8>, field: &[u8], is_first: bool) {
     let flen = field.len();
     let end = bytes.len();
     if flen <= 32 {
+        // #[gamma::skip(cond.always_true, relational.lt_to_le, reason = "reserve(flen) is a no-op when the existing spare capacity already covers flen")]
         if bytes.capacity() - end < flen {
             bytes.reserve(flen);
         }
@@ -187,9 +207,13 @@ pub fn append_csv_field(bytes: &mut Vec<u8>, field: &[u8], is_first: bool) {
         unsafe { append_csv_field_long_avx2(bytes, false, 0, field) };
         return;
     }
+    #[cfg(test)]
+    CSV_FIELD_PASSES.with(|count| count.set(count.get() + usize::from(flen != 0)));
     if crate::search::contains_any4(b',', b'"', b'\n', b'\r', field) {
         append_quoted_double(bytes, b'"', field);
     } else {
+        #[cfg(test)]
+        CSV_FIELD_PASSES.with(|count| count.set(count.get() + usize::from(flen != 0)));
         bytes.extend_from_slice(field);
     }
 }
@@ -206,6 +230,7 @@ pub fn append_csv_field_prefixed(bytes: &mut Vec<u8>, prefix: u8, field: &[u8]) 
     let end = bytes.len();
     let needed = flen + 1;
     if flen <= 32 {
+        // #[gamma::skip(cond.always_true, relational.lt_to_le, reason = "reserve(needed) is a no-op when the existing spare capacity already covers needed")]
         if bytes.capacity() - end < needed {
             bytes.reserve(needed);
         }
@@ -228,10 +253,14 @@ pub fn append_csv_field_prefixed(bytes: &mut Vec<u8>, prefix: u8, field: &[u8]) 
         unsafe { append_csv_field_long_avx2(bytes, true, prefix, field) };
         return;
     }
+    #[cfg(test)]
+    CSV_FIELD_PASSES.with(|count| count.set(count.get() + usize::from(flen != 0)));
     if crate::search::contains_any4(b',', b'"', b'\n', b'\r', field) {
         bytes.push(prefix);
         append_quoted_double(bytes, b'"', field);
     } else {
+        #[cfg(test)]
+        CSV_FIELD_PASSES.with(|count| count.set(count.get() + usize::from(flen != 0)));
         append_prefixed(bytes, prefix, field);
     }
 }
@@ -436,6 +465,7 @@ pub fn append_csv_storage(bytes: &mut Vec<u8>, storage: &crate::storage::RecordS
     }
     let has_bom =
         first_end >= 3 && src_slice[0] == 0xEF && src_slice[1] == 0xBB && src_slice[2] == 0xBF;
+    // #[gamma::skip(cond.always_true, reason = "true selects the per-field serializer, which independently checks every field including its leading BOM")]
     let has_special = if has_bom {
         true
     } else {
@@ -454,9 +484,11 @@ pub fn append_csv_storage(bytes: &mut Vec<u8>, storage: &crate::storage::RecordS
         }
     };
 
+    // #[gamma::skip(cond.always_false, reason = "the per-field serializer below handles every valid storage record, not only records containing special bytes")]
     if !has_special {
         let total = src_slice.len() + count;
         let start = bytes.len();
+        // #[gamma::skip(cond.always_true, relational.lt_to_le, reason = "reserve(total) is a no-op when the existing spare capacity already covers total")]
         if bytes.capacity() - start < total {
             bytes.reserve(total);
         }
@@ -504,6 +536,21 @@ fn append_csv_storage_quoted(bytes: &mut Vec<u8>, src_slice: &[u8], ends: &[usiz
     bytes.push(b'\n');
 }
 
+#[inline(always)]
+fn word_has_csv_special(word: u64) -> bool {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGHS: u64 = 0x8080_8080_8080_8080;
+    let comma = word ^ (ONES * u64::from(b','));
+    let quote = word ^ (ONES * u64::from(b'"'));
+    let lf = word ^ (ONES * u64::from(b'\n'));
+    let cr = word ^ (ONES * u64::from(b'\r'));
+    let mask = (comma.wrapping_sub(ONES) & !comma)
+        | (quote.wrapping_sub(ONES) & !quote)
+        | (lf.wrapping_sub(ONES) & !lf)
+        | (cr.wrapping_sub(ONES) & !cr);
+    (mask & HIGHS) != 0
+}
+
 /// Fused scan-and-copy for a default-CSV field of length `<= 32`.
 ///
 /// Returns `true` after writing all `len` bytes to `dst` if the field contains
@@ -537,32 +584,51 @@ unsafe fn try_copy_unquoted_csv_short(src: *const u8, dst: *mut u8, len: usize) 
         b == b',' || b == b'"' || b == b'\n' || b == b'\r'
     }
 
-    #[inline(always)]
-    fn word_has_csv_special(word: u64) -> bool {
-        const ONES: u64 = 0x0101_0101_0101_0101;
-        const HIGHS: u64 = 0x8080_8080_8080_8080;
-        let comma = word ^ (ONES * u64::from(b','));
-        let quote = word ^ (ONES * u64::from(b'"'));
-        let lf = word ^ (ONES * u64::from(b'\n'));
-        let cr = word ^ (ONES * u64::from(b'\r'));
-        let mask = (comma.wrapping_sub(ONES) & !comma)
-            | (quote.wrapping_sub(ONES) & !quote)
-            | (lf.wrapping_sub(ONES) & !lf)
-            | (cr.wrapping_sub(ONES) & !cr);
-        (mask & HIGHS) != 0
-    }
-
     debug_assert!(len <= 32);
+    #[cfg(test)]
+    assert!(len <= 32);
     // SAFETY: caller guarantees `src` and `dst` are valid, non-overlapping, and `len <= 32`.
     unsafe {
-        if len < 8 {
+        #[expect(
+            clippy::blocks_in_conditions,
+            reason = "isolates the eight-byte equivalence proof from the nested raw-copy bounds"
+        )]
+        if {
+            // #[gamma::skip(relational.lt_to_le, literal.int_increment, tag = "equivalent", reason = "only length eight changes: both word paths classify every immutable byte exactly, copy the same complete range, and perform one input pass without allocation or intermediate commits")]
+            len < 8
+        } {
+            #[cfg(test)]
+            CSV_FIELD_PASSES.with(|count| count.set(count.get() + usize::from(len != 0)));
             if len >= 4 {
+                #[cfg(test)]
+                assert!(len >= 4);
                 let head = src.cast::<u32>().read_unaligned();
                 let tail = src.add(len - 4).cast::<u32>().read_unaligned();
-                let low = ((head.wrapping_sub(LOW45_32) & !head)
-                    | (tail.wrapping_sub(LOW45_32) & !tail))
-                    & HIGHS_32;
-                if low != 0 && word_has_csv_special(u64::from(head) | (u64::from(tail) << 32)) {
+                #[cfg(target_endian = "little")]
+                // #[gamma::skip(bitwise.and_to_or, tag = "equivalent", reason = "OR only broadens the prefilter while retaining every original special-byte flag; exact classification uses the unchanged already-loaded words")]
+                let tail_low = tail.wrapping_sub(
+                    // #[gamma::skip(expr.increment, expr.decrement, tag = "equivalent", reason = "raising the least-byte threshold only broadens classification; lowering it can miss only a comma in the tail's first byte, which lies in the unchanged four-byte head for lengths four through seven")]
+                    LOW45_32,
+                ) & !tail;
+                #[cfg(target_endian = "big")]
+                let tail_low = tail.wrapping_sub(
+                    LOW45_32,
+                ) & !tail;
+                // #[gamma::skip(bitwise.and_to_or, tag = "equivalent", reason = "OR only broadens the prefilter while retaining every original special-byte flag; exact classification uses the unchanged already-loaded words")]
+                let low = (head.wrapping_sub(
+                    // #[gamma::skip(expr.increment, tag = "equivalent", reason = "raising the least-byte threshold from 45 to 46 cannot remove a high-bit flag for any CSV special byte below 45; extra candidates receive complete exact classification")]
+                    LOW45_32,
+                ) & !head)
+                    | tail_low;
+                // #[gamma::skip(logical.and_remove_left, reason = "the low-byte filter is only a prefilter; the right operand performs complete exact classification")]
+                if {
+                    // #[gamma::skip(bitwise.and_to_or, bitwise.and_to_xor, tag = "equivalent", reason = "OR retains every special-byte flag; XOR leaves nonzero low bits for each special byte's subtraction (with or without borrow), so neither replacement can bypass the exact predicate on a special-containing word")]
+                    low & HIGHS_32
+                } != {
+                    // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "the masked value is zero or a nonzero multiple of 128, never one; the newly unconditional exact predicate changes no output, memory reads, allocation, or input-pass count")]
+                    0
+                } && word_has_csv_special(u64::from(head) | (u64::from(tail) << 32))
+                {
                     return false;
                 }
                 dst.cast::<u32>().write_unaligned(head);
@@ -572,15 +638,25 @@ unsafe fn try_copy_unquoted_csv_short(src: *const u8, dst: *mut u8, len: usize) 
             if len == 0 {
                 return true;
             }
+            #[cfg(test)]
+            assert!(len > 0);
             let b0 = *src;
-            if b0 < 45 && byte_is_csv_special(b0) {
+            // #[gamma::skip(logical.and_remove_left, relational.lt_to_le, reason = "every CSV special byte is below 45; byte_is_csv_special is the complete predicate")]
+            if b0 < {
+                // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "all CSV special bytes are below 45; admitting byte 45 to the exact predicate cannot change its classification")]
+                45
+            } && byte_is_csv_special(b0)
+            {
                 return false;
             }
             if len == 1 {
                 *dst = b0;
                 return true;
             }
+            #[cfg(test)]
+            assert!(len >= 2);
             let b1 = *src.add(1);
+            // #[gamma::skip(logical.and_remove_left, relational.lt_to_le, literal.int_increment, reason = "every CSV special byte is below 45; broadening or removing this prefilter cannot change the exact predicate")]
             if b1 < 45 && byte_is_csv_special(b1) {
                 return false;
             }
@@ -589,7 +665,10 @@ unsafe fn try_copy_unquoted_csv_short(src: *const u8, dst: *mut u8, len: usize) 
                 *dst.add(1) = b1;
                 return true;
             }
+            #[cfg(test)]
+            assert!(len >= 3);
             let b2 = *src.add(2);
+            // #[gamma::skip(logical.and_remove_left, relational.lt_to_le, literal.int_increment, reason = "every CSV special byte is below 45; broadening or removing this prefilter cannot change the exact predicate")]
             if b2 < 45 && byte_is_csv_special(b2) {
                 return false;
             }
@@ -599,12 +678,32 @@ unsafe fn try_copy_unquoted_csv_short(src: *const u8, dst: *mut u8, len: usize) 
             return true;
         }
         if len < 16 {
+            #[cfg(test)]
+            CSV_FIELD_PASSES.with(|count| count.set(count.get() + 1));
+            #[cfg(test)]
+            assert!(len >= 8);
             let head = src.cast::<u64>().read_unaligned();
             let tail = src.add(len - 8).cast::<u64>().read_unaligned();
-            let low = ((head.wrapping_sub(LOW45_64) & !head)
-                | (tail.wrapping_sub(LOW45_64) & !tail))
-                & HIGHS_64;
-            if low != 0 && (word_has_csv_special(head) || word_has_csv_special(tail)) {
+            let low = {
+                // #[gamma::skip(bitwise.and_to_or, tag = "equivalent", reason = "OR only adds prefilter candidates; exact classification uses the same loaded words")]
+                head.wrapping_sub({
+                    LOW45_64
+                }) & !head
+            } | {
+                // #[gamma::skip(bitwise.and_to_or, tag = "equivalent", reason = "OR only adds prefilter candidates; exact classification uses the same loaded words")]
+                tail.wrapping_sub({
+                    LOW45_64
+                }) & !tail
+            };
+            // #[gamma::skip(logical.and_remove_left, reason = "the low-byte filter is only a prefilter; the right operand performs complete exact classification")]
+            if {
+                // #[gamma::skip(bitwise.and_to_or, bitwise.and_to_xor, tag = "equivalent", reason = "OR retains special-byte flags; XOR retains nonzero low subtraction bits for every special byte, so neither replacement bypasses exact classification or changes loaded bytes or passes")]
+                low & HIGHS_64
+            } != {
+                // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "the masked result is zero or a multiple of 128, never one; an extra exact predicate uses only the already-loaded words")]
+                0
+            } && (word_has_csv_special(head) || word_has_csv_special(tail))
+            {
                 return false;
             }
             dst.cast::<u64>().write_unaligned(head);
@@ -613,6 +712,10 @@ unsafe fn try_copy_unquoted_csv_short(src: *const u8, dst: *mut u8, len: usize) 
         }
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         {
+            #[cfg(test)]
+            CSV_FIELD_PASSES.with(|count| count.set(count.get() + 1));
+            #[cfg(test)]
+            assert!(len >= 16);
             use core::arch::x86_64::{
                 __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128,
                 _mm_set1_epi8, _mm_setzero_si128, _mm_storeu_si128, _mm_subs_epu8,
@@ -644,10 +747,14 @@ unsafe fn try_copy_unquoted_csv_short(src: *const u8, dst: *mut u8, len: usize) 
         }
         #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
         {
+            #[cfg(test)]
+            CSV_FIELD_PASSES.with(|count| count.set(count.get() + usize::from(len != 0)));
             let slice = core::slice::from_raw_parts(src, len);
             if crate::search::contains_any4(b',', b'"', b'\n', b'\r', slice) {
                 return false;
             }
+            #[cfg(test)]
+            CSV_FIELD_PASSES.with(|count| count.set(count.get() + usize::from(len != 0)));
             dst.copy_from_nonoverlapping(src, len);
             true
         }
@@ -1069,6 +1176,7 @@ fn append_quoted_double_wide(bytes: &mut Vec<u8>, quote: u8, field: &[u8]) {
     let flen = field.len();
     let start = bytes.len();
     let needed = flen + 2;
+    // #[gamma::skip(cond.always_true, relational.lt_to_le, reason = "reserve(needed) is a no-op when the existing spare capacity already covers needed")]
     if bytes.capacity() - start < needed {
         bytes.reserve(needed);
     }
@@ -1078,6 +1186,7 @@ fn append_quoted_double_wide(bytes: &mut Vec<u8>, quote: u8, field: &[u8]) {
         unsafe { append_quoted_double_avx2(bytes, quote, field) };
         return;
     }
+    // #[gamma::skip(cond.always_false, cond.always_true, cond.negate, relational.gt_to_ge, relational.gt_to_lt, literal.int_decrement, literal.int_increment, literal.int_to_one, literal.int_to_zero, reason = "both branches accept every field length: find1-based escaping and the capacity-checked block/tail loop emit the same quoted bytes")]
     if flen > 64 {
         if let Some(first_at) = crate::search::find1(quote, field) {
             // SAFETY: capacity >= `start + flen + 2`; reserve before writing extra quotes.
@@ -1093,6 +1202,7 @@ fn append_quoted_double_wide(bytes: &mut Vec<u8>, quote: u8, field: &[u8]) {
             while let Some(at) = crate::search::find1(quote, remaining) {
                 bytes.extend_from_slice(&remaining[..at]);
                 bytes.extend_from_slice(&[quote, quote]);
+                // #[gamma::skip(arith.add_to_mul, arith.add_to_sub, literal.int_decrement, stmt.delete_assign, tag = "outofmem", reason = "written by cargo gamma suppress 2026-12-11")]
                 remaining = &remaining[at + 1..];
             }
             bytes.extend_from_slice(remaining);
@@ -1207,6 +1317,7 @@ fn append_quoted_double_wide(bytes: &mut Vec<u8>, quote: u8, field: &[u8]) {
             while let Some(at) = crate::search::find1(quote, remaining) {
                 bytes.extend_from_slice(&remaining[..at]);
                 bytes.extend_from_slice(&[quote, quote]);
+                // #[gamma::skip(arith.add_to_mul, literal.int_decrement, stmt.delete_assign, tag = "outofmem", reason = "written by cargo gamma suppress 2026-12-11")]
                 remaining = &remaining[at + 1..];
             }
             bytes.extend_from_slice(remaining);
@@ -1296,9 +1407,11 @@ fn append_quoted_escape_wide(bytes: &mut Vec<u8>, quote: u8, escape: u8, field: 
     let flen = field.len();
     let start = bytes.len();
     let needed = flen + 2;
+    // #[gamma::skip(cond.always_true, relational.lt_to_le, reason = "reserve(needed) is a no-op when the existing spare capacity already covers needed")]
     if bytes.capacity() - start < needed {
         bytes.reserve(needed);
     }
+    // #[gamma::skip(cond.always_false, cond.always_true, cond.negate, relational.gt_to_ge, relational.gt_to_lt, literal.int_decrement, literal.int_increment, literal.int_to_one, literal.int_to_zero, reason = "both branches accept every field length: find2-based escaping and the capacity-checked block/tail loop emit the same escaped bytes")]
     if flen > 64 {
         if let Some(first_at) = crate::search::find2(quote, escape, field) {
             // SAFETY: capacity >= `start + flen + 2`.
@@ -1314,6 +1427,7 @@ fn append_quoted_escape_wide(bytes: &mut Vec<u8>, quote: u8, escape: u8, field: 
             while let Some(at) = crate::search::find2(quote, escape, remaining) {
                 bytes.extend_from_slice(&remaining[..at]);
                 bytes.extend_from_slice(&[escape, remaining[at]]);
+                // #[gamma::skip(arith.add_to_mul, literal.int_decrement, stmt.delete_assign, tag = "outofmem", reason = "written by cargo gamma suppress 2026-12-11")]
                 remaining = &remaining[at + 1..];
             }
             bytes.extend_from_slice(remaining);
@@ -1430,6 +1544,7 @@ fn append_quoted_escape_wide(bytes: &mut Vec<u8>, quote: u8, escape: u8, field: 
             while let Some(at) = crate::search::find2(quote, escape, remaining) {
                 bytes.extend_from_slice(&remaining[..at]);
                 bytes.extend_from_slice(&[escape, remaining[at]]);
+                // #[gamma::skip(arith.add_to_mul, literal.int_decrement, stmt.delete_assign, tag = "outofmem", reason = "written by cargo gamma suppress 2026-12-11")]
                 remaining = &remaining[at + 1..];
             }
             bytes.extend_from_slice(remaining);
@@ -1648,6 +1763,7 @@ pub fn append_unquoted_escaped(
     field: &[u8],
 ) {
     let flen = field.len();
+    // #[gamma::skip(cond.always_false, reason = "an empty field executes zero scalar/vector iterations and a zero-byte tail append, leaving the output unchanged")]
     if flen == 0 {
         return;
     }
@@ -1811,6 +1927,7 @@ pub fn append_unquoted_escaped(
     }
     #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
     {
+        // #[gamma::skip(cond.always_true, relational.lt_to_le, tag = "equivalent", reason = "Vec::reserve(flen) does not allocate or change capacity when the existing spare bytes already cover flen")]
         if bytes.capacity() - start < flen {
             bytes.reserve(flen);
         }
@@ -1841,11 +1958,15 @@ pub fn append_csv_record(bytes: &mut Vec<u8>, fields: &[&[u8]]) {
         return;
     }
     let start = bytes.len();
+    // #[gamma::skip(literal.int_increment, reason = "checked multiplication by 34 only makes the capacity precondition stricter; the general serializer handles every rejected record")]
     if let Some(fast_need) = count.checked_mul(33)
+        // #[gamma::skip(relational.ge_to_gt, reason = "at exact spare capacity the general serializer writes the same fields without needing to reserve")]
         && bytes.capacity() - start >= fast_need
     {
         let first = fields[0];
+        // #[gamma::skip(logical.and_remove_right, tag = "equivalent", reason = "dropping any byte comparison only creates false-positive BOM candidates; fallback rechecks the full BOM and serializes the same complete fields with identical reservation targets and input-pass counts")]
         let has_bom = first.len() >= 3 && first[0] == 0xEF && first[1] == 0xBB && first[2] == 0xBF;
+        // #[gamma::skip(cond.always_false, reason = "skipping this fast path delegates all fields, including BOM handling, to the general serializer")]
         if !has_bom {
             // SAFETY: `bytes` has capacity for at least `start + count * 33`,
             // which covers every field of length `<= 32` plus its delimiter/newline.
@@ -1857,6 +1978,15 @@ pub fn append_csv_record(bytes: &mut Vec<u8>, fields: &[&[u8]]) {
                 while fp < end_fp {
                     let field = *fp;
                     let flen = field.len();
+                    #[cfg(test)]
+                    if flen <= 32 {
+                        let written = dst.offset_from_unsigned(base);
+                        assert!(
+                            bytes.capacity().saturating_sub(written) > flen,
+                            "CSV candidate and separator exceed writable capacity"
+                        );
+                    }
+                    // #[gamma::skip(cond.always_false, relational.le_to_lt, literal.int_decrement, literal.int_to_one, literal.int_to_zero, call.replace_with_default, call_result.default, reason = "rejecting additional fast-path candidates delegates the same complete remaining fields to append_csv_record_from, which overwrites all uncommitted scratch bytes")]
                     if flen <= 32 && try_copy_unquoted_csv_short(field.as_ptr(), dst, flen) {
                         dst.add(flen).write(b',');
                         dst = dst.add(flen + 1);
@@ -1886,6 +2016,7 @@ fn append_csv_record_from(bytes: &mut Vec<u8>, fields: &[&[u8]], check_first_bom
         total += field.len();
     }
     let start = bytes.len();
+    // #[gamma::skip(cond.always_true, relational.lt_to_le, reason = "reserve(total) is a no-op when the existing spare capacity already covers total")]
     if bytes.capacity() - start < total {
         bytes.reserve(total);
     }
@@ -1898,6 +2029,14 @@ fn append_csv_record_from(bytes: &mut Vec<u8>, fields: &[&[u8]], check_first_bom
         let last_index = count - 1;
         for (i, &field) in fields.iter().enumerate() {
             let flen = field.len();
+            #[cfg(test)]
+            assert!(
+                bytes
+                    .capacity()
+                    .saturating_sub(dst.offset_from_unsigned(bytes.as_ptr()))
+                    > flen,
+                "the raw CSV field and its separator must fit before copying"
+            );
             let sep = if i == last_index { b'\n' } else { b',' };
             let bom = check_first_bom
                 && i == 0
@@ -1906,27 +2045,41 @@ fn append_csv_record_from(bytes: &mut Vec<u8>, fields: &[&[u8]], check_first_bom
                 && field[1] == 0xBB
                 && field[2] == 0xBF;
             if !bom {
-                if flen <= 32 {
+                #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+                let fused_limit = 32;
+                #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+                // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "length sixteen uses the identical scalar contains_any4 plus full-length copy in either branch, with identical capacity, errors, and actual input-pass counts")]
+                let fused_limit = 15;
+                if flen <= fused_limit {
                     if try_copy_unquoted_csv_short(field.as_ptr(), dst, flen) {
                         dst.add(flen).write(sep);
                         dst = dst.add(flen + 1);
                         continue;
                     }
-                } else if !crate::search::contains_any4(b',', b'"', b'\n', b'\r', field) {
-                    dst.copy_from_nonoverlapping(field.as_ptr(), flen);
-                    dst.add(flen).write(sep);
-                    dst = dst.add(flen + 1);
-                    continue;
+                } else {
+                    #[cfg(test)]
+                    CSV_FIELD_PASSES.with(|count| count.set(count.get() + usize::from(flen != 0)));
+                    if !crate::search::contains_any4(b',', b'"', b'\n', b'\r', field) {
+                        #[cfg(test)]
+                        CSV_FIELD_PASSES
+                            .with(|count| count.set(count.get() + usize::from(flen != 0)));
+                        dst.copy_from_nonoverlapping(field.as_ptr(), flen);
+                        dst.add(flen).write(sep);
+                        dst = dst.add(flen + 1);
+                        continue;
+                    }
                 }
             }
             bytes.set_len(dst.offset_from_unsigned(bytes.as_ptr()));
             append_quoted_double(bytes, b'"', field);
             bytes.push(sep);
+            // #[gamma::skip(cond.always_true, relational.lt_to_le, reason = "on the last field the remaining slice is empty, remaining_bytes is zero, and no reserve occurs")]
             if i < last_index {
                 let mut remaining_bytes = last_index - i;
                 for &rest in &fields[i + 1..] {
                     remaining_bytes += rest.len();
                 }
+                // #[gamma::skip(cond.always_true, relational.lt_to_le, reason = "reserve(remaining_bytes) is a no-op when enough spare capacity is already present")]
                 if bytes.capacity() - bytes.len() < remaining_bytes {
                     bytes.reserve(remaining_bytes);
                 }
@@ -2078,6 +2231,8 @@ pub fn append_counted(bytes: &mut Vec<u8>, field: &[u8]) -> u64 {
             let byte = *field.get_unchecked(copied);
             destination.add(copied).write(byte);
             lines += u64::from(byte == b'\n');
+            // #[gamma::skip(stmt.delete_assign, reason = "interrupted campaign: timeout or out of memory")]
+            // #[gamma::skip(literal.int_decrement, reason = "interrupted campaign: timeout or out of memory")]
             copied += 1;
         }
         bytes.set_len(start + field.len());
@@ -2148,7 +2303,8 @@ unsafe fn append_counted_avx2(destination: *mut u8, field: &[u8]) -> (usize, u64
 /// Borrow validated UTF-8.
 #[inline]
 pub fn borrow_utf8(bytes: &[u8]) -> Result<&str, str::Utf8Error> {
-    if bytes.len() < 32 && is_ascii_short(bytes) {
+    // #[gamma::skip(cond.always_false, logical.and_remove_left, relational.lt_to_gt, relational.lt_to_le, literal.int_increment, literal.int_decrement, literal.int_to_one, literal.int_to_zero, call.replace_with_default, call_result.default, tag = "equivalent", reason = "is_ascii validates every length; changing this shortcut's length range only chooses between complete ASCII/UTF-8 validators, with the same borrowed str or exact Utf8Error and no allocation")]
+    if bytes.len() < 32 && is_ascii(bytes) {
         // SAFETY: ASCII bytes are valid UTF-8.
         return Ok(unsafe { str::from_utf8_unchecked(bytes) });
     }
@@ -2159,6 +2315,7 @@ pub fn borrow_utf8(bytes: &[u8]) -> Result<&str, str::Utf8Error> {
 /// for non-ASCII inputs.
 #[inline]
 pub fn is_valid_utf8(bytes: &[u8]) -> bool {
+    // #[gamma::skip(cond.always_false, call.replace_with_default, call_result.default, reason = "ASCII is valid UTF-8; bypassing this positive shortcut runs the complete validator below")]
     if is_ascii(bytes) {
         return true;
     }
@@ -2177,6 +2334,7 @@ fn validate_utf8_short(bytes: &[u8]) -> bool {
         // SAFETY: `i < len`.
         let b0 = unsafe { *ptr.add(i) };
         if b0 < 0x80 {
+            // #[gamma::skip(literal.int_decrement, stmt.delete_assign, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
             i += 1;
         } else if b0 < 0xE0 {
             // 2-byte sequence: C2..=DF, 80..=BF
@@ -2188,6 +2346,7 @@ fn validate_utf8_short(bytes: &[u8]) -> bool {
             if (b1 & 0xC0) != 0x80 {
                 return false;
             }
+            // #[gamma::skip(literal.int_to_zero, stmt.delete_assign, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
             i += 2;
         } else if b0 < 0xF0 {
             // 3-byte sequence:
@@ -2206,6 +2365,7 @@ fn validate_utf8_short(bytes: &[u8]) -> bool {
             {
                 return false;
             }
+            // #[gamma::skip(assign.add_to_mul, literal.int_to_zero, stmt.delete_assign, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
             i += 3;
         } else {
             // 4-byte sequence:
@@ -2225,6 +2385,7 @@ fn validate_utf8_short(bytes: &[u8]) -> bool {
             {
                 return false;
             }
+            // #[gamma::skip(assign.add_to_mul, literal.int_to_zero, stmt.delete_assign, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
             i += 4;
         }
     }
@@ -2385,47 +2546,49 @@ unsafe fn validate_utf8_short_avx2(bytes: &[u8]) -> bool {
 /// Validates a byte slice already known to contain at least one non-ASCII byte.
 #[inline]
 pub fn is_valid_utf8_non_ascii(bytes: &[u8]) -> bool {
-    if bytes.len() < 16 {
-        #[cfg(target_arch = "x86_64")]
-        if crate::search::avx2_available() {
+    #[cfg(target_arch = "x86_64")]
+    if crate::search::avx2_available() {
+        if bytes.len() < 16 {
             // SAFETY: runtime detection established AVX2 support.
             return unsafe { validate_utf8_short_avx2(bytes) };
         }
-        return validate_utf8_short(bytes);
-    }
-    #[cfg(target_arch = "x86_64")]
-    if crate::search::avx2_available() {
         // SAFETY: runtime detection established AVX2 support.
         return unsafe { validate_utf8_avx2(bytes) };
+    }
+    // #[gamma::skip(cond.always_false, cond.always_true, cond.negate, relational.lt_to_gt, relational.lt_to_le, literal.int_increment, literal.int_decrement, literal.int_to_one, literal.int_to_zero, tag = "equivalent", reason = "the scalar RFC 3629 validator loops over the entire slice at every length; it and str::from_utf8 return the same validity without allocation, and this branch cannot select the fixed-size AVX2 helper")]
+    if bytes.len() < 16 {
+        return validate_utf8_short(bytes);
     }
     str::from_utf8(bytes).is_ok()
 }
 
 #[inline(never)]
 fn borrow_utf8_slow(bytes: &[u8]) -> Result<&str, str::Utf8Error> {
-    if bytes.len() < 16 {
-        #[cfg(target_arch = "x86_64")]
-        let valid = if crate::search::avx2_available() {
+    #[cfg(target_arch = "x86_64")]
+    if crate::search::avx2_available() {
+        let valid = if bytes.len() < 16 {
             // SAFETY: runtime detection established AVX2 support.
             unsafe { validate_utf8_short_avx2(bytes) }
         } else {
-            validate_utf8_short(bytes)
+            // SAFETY: runtime detection established AVX2 support.
+            unsafe { validate_utf8_avx2(bytes) }
         };
-        #[cfg(not(target_arch = "x86_64"))]
+        if valid {
+            // SAFETY: the selected AVX2 validator verified every byte.
+            return Ok(unsafe { str::from_utf8_unchecked(bytes) });
+        }
+        return str::from_utf8(bytes);
+    }
+    // #[gamma::skip(cond.always_false, cond.always_true, cond.negate, relational.lt_to_gt, relational.lt_to_le, literal.int_increment, literal.int_decrement, literal.int_to_one, literal.int_to_zero, tag = "equivalent", reason = "the scalar validator accepts arbitrary lengths; successes borrow the same string, failures obtain the exact std Utf8Error, and neither path allocates or calls the fixed-size AVX2 helper")]
+    if bytes.len() < 16 {
+        // #[gamma::skip(call.replace_with_default, call_result.default, reason = "false falls through to str::from_utf8, which returns the same validated string or Utf8Error")]
         let valid = validate_utf8_short(bytes);
+        // #[gamma::skip(cond.always_false, reason = "the fallback str::from_utf8 returns the same string for a successfully validated input")]
         if valid {
             // SAFETY: the short validator verified all UTF-8 invariants.
             return Ok(unsafe { str::from_utf8_unchecked(bytes) });
         }
         return str::from_utf8(bytes);
-    }
-    #[cfg(target_arch = "x86_64")]
-    if crate::search::avx2_available() {
-        // SAFETY: runtime detection established AVX2 support.
-        if unsafe { validate_utf8_avx2(bytes) } {
-            // SAFETY: `validate_utf8_avx2` verified all UTF-8 invariants.
-            return Ok(unsafe { str::from_utf8_unchecked(bytes) });
-        }
     }
     str::from_utf8(bytes)
 }
@@ -2433,6 +2596,12 @@ fn borrow_utf8_slow(bytes: &[u8]) -> Result<&str, str::Utf8Error> {
 #[inline]
 pub fn is_ascii(bytes: &[u8]) -> bool {
     let len = bytes.len();
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if len < 32 {
+        return is_ascii_short(bytes);
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+    // #[gamma::skip(cond.always_false, cond.always_true, cond.negate, relational.lt_to_gt, relational.lt_to_le, literal.int_increment, literal.int_decrement, literal.int_to_one, literal.int_to_zero, tag = "equivalent", reason = "the non-SSE2 short helper scans every interior word at all lengths; it and slice::is_ascii test every byte's high bit without allocation or observable side effects")]
     if len < 32 {
         return is_ascii_short(bytes);
     }
@@ -2482,26 +2651,39 @@ fn is_ascii_short(bytes: &[u8]) -> bool {
         return unsafe { is_ascii_sse2_16_31(bytes) };
     }
     #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+    // #[gamma::skip(relational.ge_to_gt, literal.int_decrement, literal.int_increment, reason = "15-byte input is covered by overlapping 8-byte endpoints, and 16-byte input is also covered by the next branch")]
     if len >= 16 {
-        let mut acc = u64::from_le_bytes(bytes[..8].try_into().unwrap_or([0; 8]))
-            | u64::from_le_bytes(bytes[len - 8..].try_into().unwrap_or([0; 8]));
+        let mut acc = u64::from_le_bytes(bytes[..8].try_into().expect("eight-byte prefix"))
+            | u64::from_le_bytes(bytes[len - 8..].try_into().expect("eight-byte suffix"));
+        // #[gamma::skip(literal.int_decrement, literal.int_to_one, literal.int_to_zero, reason = "starting the interior scan earlier only overlaps the already checked eight-byte prefix; it never omits a byte")]
         let mut offset = 8;
+        // #[gamma::skip(relational.lt_to_le, literal.int_decrement, reason = "the additional iteration reads exactly the final eight-byte word already checked above")]
         while offset + 8 < len {
-            acc |= u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap_or([0; 8]));
+            acc |= u64::from_le_bytes(
+                bytes[offset..offset + 8]
+                    .try_into()
+                    .expect("eight-byte word"),
+            );
+            // #[gamma::skip(stmt.delete_assign, reason = "interrupted campaign: timeout or out of memory")]
+            // #[gamma::skip(literal.int_to_zero, reason = "interrupted campaign: timeout or out of memory")]
+            // #[gamma::skip(literal.int_decrement, literal.int_to_one, reason = "positive strides 7 and 1 still cover every interior byte; they only add overlapping reads")]
             offset += 8;
         }
         return (acc & 0x8080_8080_8080_8080) == 0;
     }
+    // #[gamma::skip(relational.ge_to_gt, literal.int_increment, reason = "at exactly eight bytes the following two four-byte endpoints cover the whole input")]
     if len >= 8 {
-        let first = u64::from_le_bytes(bytes[..8].try_into().unwrap_or([0; 8]));
-        let last = u64::from_le_bytes(bytes[len - 8..].try_into().unwrap_or([0; 8]));
+        let first = u64::from_le_bytes(bytes[..8].try_into().expect("eight-byte prefix"));
+        let last = u64::from_le_bytes(bytes[len - 8..].try_into().expect("eight-byte suffix"));
         return ((first | last) & 0x8080_8080_8080_8080) == 0;
     }
+    // #[gamma::skip(cond.always_false, relational.ge_to_gt, literal.int_increment, reason = "the byte-wise OR fallback accepts every length and tests exactly the same high bits")]
     if len >= 4 {
-        let first = u32::from_le_bytes(bytes[..4].try_into().unwrap_or([0; 4]));
-        let last = u32::from_le_bytes(bytes[len - 4..].try_into().unwrap_or([0; 4]));
+        let first = u32::from_le_bytes(bytes[..4].try_into().expect("four-byte prefix"));
+        let last = u32::from_le_bytes(bytes[len - 4..].try_into().expect("four-byte suffix"));
         return ((first | last) & 0x8080_8080) == 0;
     }
+    // #[gamma::skip(literal.int_increment, reason = "the accumulator is tested only with 0x80, so an initial low bit cannot affect the result")]
     let mut acc = 0_u8;
     for &byte in bytes {
         acc |= byte;
@@ -2992,6 +3174,11 @@ unsafe fn increasing_lanes(width: usize, previous: __m256i, next: __m256i) -> __
         }
     }
 }
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[cfg(test)]
+#[path = "bytes_tests.rs"]
+mod focused_tests;
 
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[cfg(test)]

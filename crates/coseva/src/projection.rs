@@ -15,6 +15,14 @@ use core::hash::{Hash, Hasher};
 use core::slice;
 
 use crate::engine::{HeaderLookup, wide_mapping};
+
+#[cfg(test)]
+std::thread_local! {
+    static PROJECTION_CAPACITIES: core::cell::Cell<(usize, usize)> = const { core::cell::Cell::new((0, 0)) };
+    static COLLECTION_CAPACITIES: core::cell::Cell<(usize, usize)> = const { core::cell::Cell::new((0, 0)) };
+    static INDEX_TABLE_BYTES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    static COMPACT_GET_PROBES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
 use crate::error::{Error, ErrorKind};
 use crate::span::ResolvedSource;
 
@@ -44,6 +52,7 @@ impl Default for FieldProjection {
     #[inline]
     fn default() -> Self {
         Self {
+            // #[gamma::skip(literal.int_increment, reason = "len is zero, so neither unused inline slot can be observed")]
             inline: [0; 2],
             heap: Box::default(),
             len: 0,
@@ -71,6 +80,7 @@ impl FieldProjection {
     #[inline]
     fn one(first: usize) -> Self {
         Self {
+            // #[gamma::skip(literal.int_increment, reason = "len is one, so only first is ever exposed")]
             inline: [first, 0],
             heap: Box::default(),
             len: 1,
@@ -90,6 +100,7 @@ impl FieldProjection {
     fn many(indices: Box<[usize]>) -> Self {
         let len = indices.len();
         Self {
+            // #[gamma::skip(literal.int_increment, reason = "heap projections never read inline slots")]
             inline: [0; 2],
             heap: indices,
             len,
@@ -143,6 +154,7 @@ impl FieldProjection {
     pub fn new(indices: impl IntoIterator<Item = usize>) -> Self {
         let mut iter = indices.into_iter();
         let Some(first) = iter.next() else {
+            // #[gamma::skip(return_value.default, reason = "the replacement calls the identical Default implementation")]
             return Self::default();
         };
         let Some(second) = iter.next() else {
@@ -153,10 +165,14 @@ impl FieldProjection {
         };
         let (lower, _) = iter.size_hint();
         let mut collected = Vec::with_capacity(lower.saturating_add(3));
+        #[cfg(test)]
+        let initial_capacity = collected.capacity();
         collected.push(first);
         collected.push(second);
         collected.push(third);
         collected.extend(iter);
+        #[cfg(test)]
+        PROJECTION_CAPACITIES.set((initial_capacity, collected.capacity()));
         Self::many(collected.into_boxed_slice())
     }
 
@@ -215,11 +231,15 @@ impl FieldProjection {
                 .into_iter()
                 .chain(names)
                 .collect();
+            #[cfg(test)]
+            COLLECTION_CAPACITIES.set((headers_vec.capacity(), names_vec.capacity()));
             return from_headers_bytes(&headers_vec, &names_vec);
         }
 
         let headers_vec: Vec<_> = headers.collect();
         let names_vec: Vec<_> = names.collect();
+        #[cfg(test)]
+        COLLECTION_CAPACITIES.set((headers_vec.capacity(), names_vec.capacity()));
         from_headers_bytes(&headers_vec, &names_vec)
     }
 
@@ -283,10 +303,9 @@ where
 impl FieldProjection {
     #[inline]
     fn from_vec(indices: Vec<usize>) -> Self {
-        match indices.as_slice() {
-            [] => Self::default(),
-            &[first] => Self::one(first),
-            &[first, second] => Self::two([first, second]),
+        match *indices.as_slice() {
+            [first] => Self::one(first),
+            [first, second] => Self::two([first, second]),
             _ => Self::many(indices.into_boxed_slice()),
         }
     }
@@ -303,12 +322,15 @@ fn short_eq(left: &[u8], right: &[u8]) -> bool {
         return false;
     }
     if len >= 4 {
+        // #[gamma::skip(relational.le_to_lt, literal.int_decrement, reason = "an eight-byte name is also compared completely by the following two eight-byte slices")]
         if len <= 8 {
             return left[len - 4..] == right[len - 4..] && left[..4] == right[..4];
         }
+        // #[gamma::skip(cond.always_false, relational.le_to_lt, literal.int_decrement, literal.int_to_one, literal.int_to_zero, reason = "whole-name equality below is equivalent to the two overlapping eight-byte comparisons for these lengths")]
         if len <= 16 {
             return left[len - 8..] == right[len - 8..] && left[..8] == right[..8];
         }
+        // #[gamma::skip(logical.and_remove_left, reason = "full slice equality already implies equal eight-byte suffixes")]
         return left[len - 8..] == right[len - 8..] && left == right;
     }
     len == 0
@@ -449,6 +471,8 @@ where
     let name_of = |column: usize| headers[column].as_ref();
     let mut lookup = HeaderLookup::default();
     lookup.rebuild_with(headers.len(), name_of);
+    #[cfg(test)]
+    INDEX_TABLE_BYTES.update(|bytes| bytes.max(lookup.allocated_bytes()));
 
     let mut indices = Vec::with_capacity(names.len());
     for name in names {
@@ -490,13 +514,13 @@ where
     const PROBE_LIMIT: usize = 64;
 
     let columns = headers.len();
-    if columns == 0 || columns >= u32::MAX as usize {
-        return None;
-    }
-    let cap = (2 * columns).next_power_of_two();
+    let cap = compact_table_capacity(columns)?;
     let mask = cap - 1;
     let shift = u64::BITS - cap.trailing_zeros();
     let mut slots = alloc::vec![(0_u32, 0_u32); cap];
+    #[cfg(test)]
+    INDEX_TABLE_BYTES
+        .update(|bytes| bytes.max(slots.capacity() * core::mem::size_of::<(u32, u32)>()));
 
     for (column, header) in headers.iter().enumerate() {
         let name = header.as_ref();
@@ -530,6 +554,8 @@ where
         let mut resolved = None;
         for _ in 0..PROBE_LIMIT {
             let (stored, column) = slots[slot];
+            #[cfg(test)]
+            COMPACT_GET_PROBES.update(|probes| probes + 1);
             if stored == 0 {
                 break;
             }
@@ -545,6 +571,14 @@ where
         }
     }
     Some(Ok(indices))
+}
+
+fn compact_table_capacity(columns: usize) -> Option<usize> {
+    if columns == 0 || columns >= u32::MAX as usize {
+        None
+    } else {
+        Some((2 * columns).next_power_of_two())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -633,11 +667,7 @@ impl FieldProjection {
         reason = "inlining keeps ProjectedFields small enough for callers to inline"
     )]
     fn iter_indices(&self) -> slice::Iter<'_, usize> {
-        if self.len == 2 {
-            self.inline.iter()
-        } else {
-            self.indices().iter()
-        }
+        self.indices().iter()
     }
 }
 
@@ -764,6 +794,494 @@ impl ExactSizeIterator for ProjectedTextFields<'_, '_> {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn nine_byte_name_with_hash(hash: u64) -> [u8; 9] {
+        let seed = 0x517c_c1b7_2722_0a95_u64;
+        let mut inverse = seed;
+        for _ in 0..5 {
+            inverse = inverse.wrapping_mul(2_u64.wrapping_sub(seed.wrapping_mul(inverse)));
+        }
+        let first = (hash.wrapping_mul(inverse) ^ u64::from(b'q') ^ 9)
+            .rotate_right(5)
+            .wrapping_mul(inverse);
+        let mut name = [b'q'; 9];
+        name[..8].copy_from_slice(&first.to_le_bytes());
+        name
+    }
+
+    #[test]
+    fn exact_sized_projections_collect_without_growing_or_overallocating_the_temporary_vector() {
+        let projection = FieldProjection::new([4, 0, 4, 2, 1]);
+        assert_eq!(projection.indices(), [4, 0, 4, 2, 1]);
+        assert_eq!(
+            PROJECTION_CAPACITIES.get(),
+            (projection.len(), projection.len())
+        );
+        for names in [vec!["b"], vec!["b", "a"]] {
+            COLLECTION_CAPACITIES.set((0, 0));
+            let projection = FieldProjection::from_headers(["a", "b"], &names).unwrap();
+            assert_eq!(
+                projection.indices(),
+                if names.len() == 1 {
+                    &[1][..]
+                } else {
+                    &[1, 0][..]
+                }
+            );
+            assert_eq!(COLLECTION_CAPACITIES.get(), (0, 0));
+        }
+    }
+
+    #[test]
+    fn a_single_collected_name_preserves_missing_and_duplicate_errors() {
+        for (headers, name, kind, message) in [
+            (
+                ["a", "b"],
+                "absent",
+                ErrorKind::MissingHeader,
+                "missing projected header \"absent\"",
+            ),
+            (
+                ["a", "a"],
+                "a",
+                ErrorKind::DuplicateHeader,
+                "duplicate projected header \"a\"",
+            ),
+        ] {
+            let names = core::iter::once(name).filter(|_| true);
+            let error = FieldProjection::from_headers(headers, names).unwrap_err();
+            assert_eq!(error.kind(), kind);
+            assert_eq!(error.to_string(), message);
+        }
+    }
+
+    #[test]
+    fn compact_resolution_uses_half_width_slots_and_only_reads_matching_fingerprints() {
+        use core::cell::Cell;
+        struct Counted<'a> {
+            bytes: &'a [u8],
+            reads: &'a Cell<usize>,
+        }
+        impl AsRef<[u8]> for Counted<'_> {
+            fn as_ref(&self) -> &[u8] {
+                self.reads.set(self.reads.get() + 1);
+                self.bytes
+            }
+        }
+        let names = [
+            nine_byte_name_with_hash(2),
+            nine_byte_name_with_hash(4),
+            nine_byte_name_with_hash(6),
+        ];
+        let reads = Cell::new(0);
+        let headers = names
+            .iter()
+            .map(|bytes| Counted {
+                bytes,
+                reads: &reads,
+            })
+            .collect::<Vec<_>>();
+        INDEX_TABLE_BYTES.set(0);
+        assert_eq!(resolve_names_indexed(&headers, &[names[2]]).unwrap(), [2]);
+        assert_eq!(reads.get(), headers.len() + 1);
+        assert_eq!(
+            INDEX_TABLE_BYTES.get(),
+            compact_table_capacity(headers.len()).unwrap() * core::mem::size_of::<(u32, u32)>()
+        );
+        let extreme = nine_byte_name_with_hash(u64::MAX);
+        assert_eq!(
+            resolve_names_indexed_compact(&[extreme], &[extreme])
+                .unwrap()
+                .unwrap(),
+            [0]
+        );
+    }
+
+    #[test]
+    fn compact_queries_stop_on_vacancy_success_and_the_exact_probe_limit() {
+        for count in [1, 64] {
+            let cap = compact_table_capacity(count).unwrap();
+            let shift = 64 - cap.trailing_zeros();
+            let headers = (0..count)
+                .map(|slot| nine_byte_name_with_hash(((slot as u64) << shift) | 2))
+                .collect::<Vec<_>>();
+            let absent = nine_byte_name_with_hash(if count == 1 { (1 << shift) | 4 } else { 4 });
+            COMPACT_GET_PROBES.set(0);
+            let error = resolve_names_indexed_compact(&headers, &[absent])
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::MissingHeader);
+            assert_eq!(COMPACT_GET_PROBES.get(), count);
+            COMPACT_GET_PROBES.set(0);
+            assert_eq!(
+                resolve_names_indexed_compact(&headers, &[headers[0]])
+                    .unwrap()
+                    .unwrap(),
+                [0]
+            );
+            assert_eq!(COMPACT_GET_PROBES.get(), 1);
+        }
+    }
+
+    #[test]
+    fn indexed_projection_handles_empty_short_binary_and_long_names_without_hash_aliasing() {
+        let mut headers: Vec<Vec<u8>> = (0_u8..=96)
+            .map(|len| {
+                (0..len)
+                    .map(|i| i.wrapping_mul(37).wrapping_add(len))
+                    .collect()
+            })
+            .collect();
+        headers.extend([b"abcde".to_vec(), b"abcdE".to_vec(), b"Abcde".to_vec()]);
+        let names: Vec<_> = headers.iter().rev().collect();
+        let expected: Vec<_> = (0..headers.len()).rev().collect();
+        assert_eq!(resolve_names_indexed(&headers, &names).unwrap(), expected);
+        assert_eq!(
+            resolve_names_indexed(&headers, &[b"missing".as_slice()])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::MissingHeader
+        );
+        for duplicate in [0, 1, 3, 4, 5, 7, 8, 9, 96] {
+            let mut repeated = headers.clone();
+            repeated.push(headers[duplicate].clone());
+            assert_eq!(
+                resolve_names_indexed(&repeated, &[&headers[duplicate]])
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::DuplicateHeader
+            );
+        }
+    }
+
+    #[test]
+    fn inline_projection_cursors_exhaust_correctly_in_every_mixed_direction() {
+        let projection = FieldProjection::from_vec(vec![7, 3]);
+        for backwards_first in [false, true] {
+            let mut cursor = projection.cursor();
+            assert_eq!(cursor.len(), 2);
+            assert_eq!(
+                if backwards_first {
+                    cursor.next_back()
+                } else {
+                    cursor.next()
+                },
+                Some(if backwards_first { 3 } else { 7 })
+            );
+            assert_eq!(cursor.len(), 1);
+            assert_eq!(
+                if backwards_first {
+                    cursor.next()
+                } else {
+                    cursor.next_back()
+                },
+                Some(if backwards_first { 7 } else { 3 })
+            );
+            assert_eq!(cursor.len(), 0);
+            assert_eq!(cursor.next_back(), None);
+            assert_eq!(cursor.next(), None);
+            assert_eq!(cursor.next_back(), None);
+        }
+    }
+
+    #[test]
+    fn projected_text_debug_and_clones_preserve_remaining_inline_cursor_state() {
+        let record = crate::TextRecord::from(
+            ["a", "b", "c", "d", "e", "f", "g", "h"]
+                .map(str::to_owned)
+                .to_vec(),
+        );
+        let projection = FieldProjection::new([7, 3]);
+        let mut fields = record.project(&projection);
+        assert!(format!("{fields:?}").contains("indices: Inline { a: 7, b: 3, rem: 2 }"));
+        let mut cloned = fields.clone();
+        assert_eq!(fields.next(), Some(Some("h")));
+        assert_eq!(fields.size_hint(), (1, Some(1)));
+        assert!(format!("{fields:?}").contains("indices: Inline { a: 3, b: 3, rem: 1 }"));
+        assert_eq!(cloned.next_back(), Some(Some("d")));
+        assert_eq!(cloned.next(), Some(Some("h")));
+        assert_eq!(cloned.next(), None);
+        assert_eq!(fields.next_back(), Some(Some("d")));
+        assert_eq!(fields.next(), None);
+        assert!(format!("{fields:?}").contains("rem: 0"));
+    }
+
+    #[test]
+    fn compact_resolution_exposes_success_missing_duplicate_and_empty_outcomes() {
+        assert!(resolve_names_indexed_compact::<&str, &str>(&[], &["missing"]).is_none());
+        for width in 1..=20 {
+            let headers: Vec<_> = (0..100)
+                .map(|column| format!("{column:03}{}", "x".repeat(width)))
+                .collect();
+            let names = [&headers[99], &headers[0], &headers[37], &headers[99]];
+            assert_eq!(
+                resolve_names_indexed_compact(&headers, &names)
+                    .expect("compact table fits")
+                    .expect("unique names"),
+                [99, 0, 37, 99]
+            );
+            let error = resolve_names_indexed_compact(&headers, &["absent"])
+                .expect("compact missing result")
+                .expect_err("missing header");
+            assert_eq!(error.kind(), ErrorKind::MissingHeader);
+            assert!(error.to_string().contains("absent"));
+            let mut duplicate = headers.clone();
+            duplicate[99] = duplicate[0].clone();
+            assert!(resolve_names_indexed_compact(&duplicate, &names).is_none());
+        }
+    }
+
+    #[test]
+    fn collected_projections_preserve_hash_equality_order_and_double_ended_cursors() {
+        use std::hash::DefaultHasher;
+
+        fn hash(projection: &FieldProjection) -> u64 {
+            let mut state = DefaultHasher::new();
+            projection.hash(&mut state);
+            state.finish()
+        }
+        let choices = [
+            vec![],
+            vec![7],
+            vec![7, 3],
+            vec![3, 7],
+            vec![7, 3, 11],
+            vec![7, 3, 12],
+            vec![7, 3, 12, 9],
+            vec![7, 3, 12, 9, 5],
+        ];
+        let projections: Vec<_> = choices
+            .iter()
+            .cloned()
+            .map(FieldProjection::from_vec)
+            .collect();
+        for (i, projection) in projections.iter().enumerate() {
+            let rebuilt = FieldProjection::new(choices[i].iter().copied());
+            assert_eq!(projection, &rebuilt);
+            assert_eq!(hash(projection), hash(&rebuilt));
+            for other in projections.iter().skip(i + 1) {
+                assert_ne!(projection, other);
+                assert_ne!(hash(projection), hash(other));
+            }
+            let mut cursor = projection.cursor();
+            let mut expected = std::collections::VecDeque::from(choices[i].clone());
+            for step in 0..choices[i].len() + 2 {
+                assert_eq!(cursor.len(), expected.len());
+                if step % 2 == 0 {
+                    assert_eq!(cursor.next_back(), expected.pop_back());
+                } else {
+                    assert_eq!(cursor.next(), expected.pop_front());
+                }
+            }
+            assert_eq!(cursor.next_back(), None);
+            assert_eq!(cursor.next(), None);
+        }
+    }
+
+    #[test]
+    fn exact_size_hints_are_distinguished_from_lower_bounds() {
+        assert_eq!(exact_bound(&[1, 2].iter()), Some(2));
+        assert_eq!(exact_bound(&core::iter::empty::<usize>()), Some(0));
+        assert_eq!(exact_bound(&(0..10).filter(|n| n % 2 == 0)), None);
+    }
+
+    #[test]
+    fn compact_lookup_keeps_equal_fingerprints_and_repeated_requests_distinct() {
+        let headers: Vec<_> = (0..160).map(|index| format!("same{index:04}")).collect();
+        let requested = [
+            headers[159].as_str(),
+            headers[0].as_str(),
+            headers[80].as_str(),
+            headers[159].as_str(),
+        ];
+        let resolved = resolve_names_indexed(&headers, &requested).expect("known names");
+        assert_eq!(resolved, [159, 0, 80, 159]);
+        let error = resolve_names_indexed(&headers, &["same9999"]).expect_err("absent name");
+        assert_eq!(error.kind(), ErrorKind::MissingHeader);
+        assert!(error.to_string().contains("same9999"));
+    }
+
+    #[test]
+    fn compact_lookup_duplicates_fall_back_without_rejecting_unrequested_names() {
+        let headers = ["present", "repeat", "other", "repeat"];
+        assert_eq!(
+            resolve_names_indexed(&headers, &["other", "present"]).expect("unique requests"),
+            [2, 0],
+        );
+        let error = resolve_names_indexed(&headers, &["repeat"])
+            .expect_err("the requested header is duplicated");
+        assert_eq!(error.kind(), ErrorKind::DuplicateHeader);
+        assert!(error.to_string().contains("repeat"));
+        let error = resolve_names_indexed(&headers, &["absent"]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::MissingHeader);
+        assert_eq!(error.to_string(), "missing projected header \"absent\"");
+    }
+
+    #[test]
+    fn projection_names_survive_a_long_compact_collision_chain() {
+        let columns = 65usize;
+        let cap = (2 * columns).next_power_of_two();
+        let shift = u64::BITS - cap.trailing_zeros();
+        let headers: Vec<_> = (0..=u16::MAX)
+            .map(|index| format!("head{index:04x}"))
+            .filter(|name| hash_compact_name(name.as_bytes()) >> shift == 0)
+            .take(columns)
+            .collect();
+        assert_eq!(headers.len(), columns, "enough colliding header names");
+        let requested = [&headers[64], &headers[32], &headers[0]];
+        assert_eq!(
+            resolve_names_indexed(&headers, &requested).expect("bounded collision fallback"),
+            [64, 32, 0],
+        );
+    }
+
+    #[test]
+    fn compact_table_capacity_rejects_unrepresentable_columns_without_allocating() {
+        for columns in [0, u32::MAX as usize, usize::MAX] {
+            assert_eq!(compact_table_capacity(columns), None);
+        }
+        for (columns, capacity) in [
+            (1, 2),
+            (2, 4),
+            (3, 8),
+            (4, 8),
+            (5, 16),
+            (63, 128),
+            (64, 128),
+            (65, 256),
+            (128, 256),
+            (129, 512),
+        ] {
+            assert_eq!(compact_table_capacity(columns), Some(capacity));
+        }
+    }
+
+    #[test]
+    fn compact_resolution_stops_at_the_exact_adversarial_probe_limit() {
+        // Fixed distinct names collide in a 256-slot table; generating them with
+        // hash_compact_name here would let a mutated hash redefine the test input.
+        let columns = [
+            95, 157, 594, 656, 717, 777, 839, 901, 1342, 1404, 1841, 2086, 2608, 3356, 3512, 3574,
+            4077, 4201, 4516, 4766, 5141, 5203, 5265, 5448, 5951, 6013, 6450, 6512, 7561, 7876,
+            8121, 8183, 8320, 8381, 8443, 8503, 8565, 8880, 9068, 9375, 9690, 9750, 9812, 9874,
+            10315, 10622, 11020, 11082, 11176, 11238, 12430, 12867, 12929, 12990, 13112, 13174,
+            13489, 13677, 14114, 14176, 14359, 14421, 14881, 15103, 15602,
+        ];
+        let headers: Vec<_> = columns
+            .iter()
+            .map(|column| format!("head{column:04x}"))
+            .collect();
+        for count in [63, 64] {
+            let names = [&headers[count - 1], &headers[0], &headers[count / 2]];
+            assert_eq!(
+                resolve_names_indexed_compact(&headers[..count], &names)
+                    .expect("within the probe budget")
+                    .unwrap(),
+                [count - 1, 0, count / 2]
+            );
+        }
+        let names = [&headers[64], &headers[0], &headers[32]];
+        assert!(
+            resolve_names_indexed_compact(&headers, &names).is_none(),
+            "the sixty-fifth colliding header must select the bounded fallback"
+        );
+        assert_eq!(
+            resolve_names_indexed(&headers, &names).unwrap(),
+            [64, 0, 32]
+        );
+    }
+
+    #[test]
+    fn compact_resolution_bounds_collisions_at_the_short_name_lower_boundary() {
+        let columns = [
+            771, 801, 994, 1065, 1437, 2316, 2346, 2438, 2539, 2799, 3506, 3536, 3800, 3830, 3919,
+            3949, 3979, 4280, 4310, 4340, 4429, 4459, 5430, 5460, 5490, 5520, 5784, 5855, 6562,
+            6592, 6822, 6941, 6971, 7164, 7942, 7972, 8002, 8452, 8482, 8512, 8776, 9118, 9997,
+            10027, 10220, 11187, 11217, 11481, 11511, 11630, 11660, 13141, 13171, 13201, 13242,
+            13465, 13566, 14243, 14273, 14537, 14567, 14686, 14716, 14746, 15623,
+        ];
+        let headers: Vec<_> = columns
+            .iter()
+            .map(|column| format!("{column:04x}"))
+            .collect();
+        let names = [&headers[63], &headers[0], &headers[32]];
+        assert_eq!(
+            resolve_names_indexed_compact(&headers[..64], &names)
+                .expect("sixty-four colliding four-byte names fit the probe budget")
+                .unwrap(),
+            [63, 0, 32]
+        );
+        let names = [&headers[64], &headers[0], &headers[32]];
+        assert!(resolve_names_indexed_compact(&headers, &names).is_none());
+        assert_eq!(
+            resolve_names_indexed(&headers, &names).unwrap(),
+            [64, 0, 32]
+        );
+    }
+
+    #[test]
+    fn compact_resolution_bounds_binary_clusters_at_both_hash_wrap_boundaries() {
+        // Independent fixed byte words create clusters at each end of the table;
+        // deriving inputs with the hash under test would hide changes to routing.
+        const INPUT_MULTIPLIER: u64 = 0x2040_003d_7809_70bd;
+        for base in [0_u64, u64::MAX - 64] {
+            let headers: Vec<_> = (0..=64)
+                .map(|offset| ((base + offset).wrapping_mul(INPUT_MULTIPLIER) ^ 8).to_le_bytes())
+                .collect();
+            let names = [headers[63], headers[0], headers[32]];
+            assert_eq!(
+                resolve_names_indexed_compact(&headers[..64], &names)
+                    .expect("sixty-four colliding binary names fit the probe budget")
+                    .unwrap(),
+                [63, 0, 32]
+            );
+            let names = [headers[64], headers[0], headers[32]];
+            assert!(resolve_names_indexed_compact(&headers, &names).is_none());
+            assert_eq!(
+                resolve_names_indexed(&headers, &names).unwrap(),
+                [64, 0, 32]
+            );
+        }
+    }
+
+    #[test]
+    fn nine_byte_names_differing_only_in_the_middle_do_not_exhaust_compact_probing() {
+        let headers: Vec<_> = (0..=64)
+            .map(|middle| [b'a', b'b', b'c', b'd', middle, b'w', b'x', b'y', b'z'])
+            .collect();
+        let names = [headers[64], headers[0], headers[32]];
+        assert_eq!(
+            resolve_names_indexed_compact(&headers, &names)
+                .expect("nine-byte hashing must include the middle byte")
+                .unwrap(),
+            [64, 0, 32]
+        );
+    }
+
+    #[test]
+    fn short_header_equality_checks_both_ends_and_every_interior_byte() {
+        for len in 0..=33 {
+            let header: Vec<_> = (0..len).map(|index| b'a' + (index % 26)).collect();
+            assert!(short_eq(&header, &header));
+            let mut longer = header.clone();
+            longer.push(b'x');
+            assert!(!short_eq(&header, &longer));
+            assert!(!short_eq(&longer, &header));
+            for index in 0..header.len() {
+                let mut other = header.clone();
+                other[index] ^= 0x80;
+                assert!(!short_eq(&header, &other), "len={len}, index={index}");
+            }
+        }
+    }
+
+    #[test]
+    fn two_name_resolution_preserves_the_first_requested_error() {
+        let error = resolve_two_names([b"present".as_slice()].into_iter(), b"absent", b"absent")
+            .expect_err("the repeated requested name is absent");
+        assert_eq!(error.kind(), ErrorKind::MissingHeader);
+        assert!(error.to_string().contains("absent"));
+    }
 
     #[test]
     fn collected_name_resolution_preserves_sparse_and_indexed_positions() {

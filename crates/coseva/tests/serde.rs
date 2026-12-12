@@ -29,6 +29,9 @@ use serde::{Deserialize, Serialize};
 
 mod common;
 
+#[path = "common/serde_metadata.rs"]
+mod metadata_tests;
+
 use common::unheaded;
 
 #[test]
@@ -4747,6 +4750,75 @@ fn locations_round_trip_through_json() {
     ] {
         assert!(serde_json::from_str::<Location>(json).is_err(), "{json}");
     }
+}
+
+#[test]
+fn location_sequence_errors_report_each_missing_position() {
+    for count in 0..4 {
+        let input = serde_json::to_string(&[11_u64, 22, 33, 44][..count]).unwrap();
+        let error = serde_json::from_str::<Location>(&input).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with(&format!("invalid length {count}, expected struct Location")),
+            "{input}: {error}",
+        );
+    }
+}
+
+#[test]
+fn location_map_errors_name_each_missing_and_duplicate_field() {
+    let fields = ["byte", "line", "record", "field"];
+    for omitted in fields {
+        let mut input = serde_json::json!({"byte":11,"line":22,"record":33,"field":44});
+        input.as_object_mut().unwrap().remove(omitted);
+        let error = serde_json::from_value::<Location>(input).unwrap_err();
+        assert_eq!(error.to_string(), format!("missing field `{omitted}`"));
+    }
+    for duplicated in fields {
+        let input = format!(r#"{{"byte":11,"line":22,"record":33,"field":44,"{duplicated}":55}}"#);
+        let error = serde_json::from_str::<Location>(&input).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with(&format!("duplicate field `{duplicated}`")),
+            "{error}",
+        );
+    }
+}
+
+#[test]
+fn location_field_conversion_failures_propagate_in_maps_and_sequences() {
+    for invalid in 0..4 {
+        let mut sequence = serde_json::json!([11, 22, 33, 44]);
+        sequence[invalid] = serde_json::Value::Bool(true);
+        serde_json::from_value::<Location>(sequence).expect_err("invalid sequence field");
+        let mut map = serde_json::json!({"byte":11,"line":22,"record":33,"field":44});
+        map[["byte", "line", "record", "field"][invalid]] = serde_json::Value::Bool(true);
+        serde_json::from_value::<Location>(map).expect_err("invalid map field");
+    }
+}
+
+#[test]
+fn malformed_ignored_location_fields_return_a_deserialization_error() {
+    for input in [
+        r#"{"byte":11,"line":22,"record":33,"field":44,"ignored":[}"#,
+        r#"{"byte":11,"line":22,"record":33,"field":44,"ignored":{"nested":}"#,
+    ] {
+        assert!(serde_json::from_str::<Location>(input).is_err(), "{input}");
+    }
+}
+
+#[test]
+fn scalar_i128_serialization_preserves_nonzero_signed_extremes() {
+    let memory = GlobalPool::new();
+    let mut writer = default_csv_writer(&memory);
+    writer.push_serialized(&i128::MIN).expect("minimum i128");
+    writer.push_serialized(&i128::MAX).expect("maximum i128");
+    assert_eq!(
+        writer.finish_vec().expect("serialized integers"),
+        format!("{}\n{}\n", i128::MIN, i128::MAX).as_bytes(),
+    );
 }
 
 #[test]

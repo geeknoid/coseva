@@ -227,6 +227,94 @@ fn seq_size_hint_counts_the_remaining_fields() {
     assert_eq!(seq.size_hint(), Some(2));
 }
 
+#[test]
+fn sequence_visitors_cannot_silently_leave_record_fields_unconsumed() {
+    #[derive(Debug, PartialEq)]
+    struct OnlyFirst(u8);
+
+    impl<'de> Deserialize<'de> for OnlyFirst {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct FirstVisitor;
+            impl<'de> serde::de::Visitor<'de> for FirstVisitor {
+                type Value = OnlyFirst;
+
+                fn expecting(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                    formatter.write_str("a record beginning with an unsigned byte")
+                }
+
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Self::Value, A::Error> {
+                    seq.next_element::<u8>()?
+                        .map(OnlyFirst)
+                        .ok_or_else(|| serde::de::Error::custom("missing first field"))
+                }
+            }
+            deserializer.deserialize_seq(FirstVisitor)
+        }
+    }
+
+    for fields in [1, 2, 3] {
+        let record: ByteRecord = core::iter::repeat_n("7", fields).collect();
+        let result = deserialize_byte_record_owned::<OnlyFirst>(&record, None);
+        if fields == 1 {
+            assert_eq!(result.unwrap(), OnlyFirst(7));
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(
+                error.kind(),
+                ErrorKind::FieldCountMismatch {
+                    expected: 1,
+                    actual: fields,
+                }
+            );
+            assert_eq!(error.location().field, 1);
+        }
+    }
+}
+
+#[test]
+fn map_entries_reject_values_without_header_keys_at_the_first_extra_field() {
+    for columns in [0, 1, 2] {
+        let headers: ByteRecord = (0..columns).map(|column| format!("col{column}")).collect();
+        let record: ByteRecord = core::iter::repeat_n("7", columns + 2).collect();
+        let mut cache = StructCache::new();
+        cache.sync(Some(&headers));
+        let error = deserialize_byte_record_owned::<std::collections::BTreeMap<String, u8>>(
+            &record,
+            Some(HeaderView::Full(&cache)),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.kind(),
+            ErrorKind::FieldCountMismatch {
+                expected: columns,
+                actual: columns + 2,
+            }
+        );
+        assert_eq!(error.location().field, columns);
+    }
+}
+
+#[test]
+fn map_entry_value_errors_preserve_the_second_column_and_header_name() {
+    let headers: ByteRecord = ["first", "second"].into_iter().collect();
+    let mut cache = StructCache::new();
+    cache.sync(Some(&headers));
+    for fields in [&["7", "oops"][..], &["7"][..]] {
+        let record: ByteRecord = fields.iter().copied().collect();
+        let error = deserialize_byte_record_owned::<std::collections::BTreeMap<String, u8>>(
+            &record,
+            Some(HeaderView::Full(&cache)),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Serde);
+        assert_eq!(error.location().field, 1);
+        assert_eq!(error.field_name(), Some("second"));
+    }
+}
+
 /// A self-describing value asks the record deserializer for
 /// `deserialize_any`, which presents the record as a sequence of fields.
 #[derive(Debug, PartialEq)]

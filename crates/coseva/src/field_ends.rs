@@ -188,6 +188,31 @@ mod tests {
     use crate::byte_record::ByteRecord;
 
     #[test]
+    fn exhausted_null_flags_remain_exhausted_after_every_skip() {
+        let mut record = ByteRecord::new();
+        record.push_null();
+        record.push_field("value");
+        for skip in [0, 1, 2, 3, usize::MAX] {
+            let mut flags = record.null_flags();
+            let expected = [true, false].get(skip).copied();
+            assert_eq!(flags.nth(skip), expected);
+            if skip == 0 {
+                assert_eq!(flags.next(), Some(false));
+            }
+            assert_eq!(flags.next(), None);
+            assert_eq!(flags.index, flags.len);
+            assert_eq!(flags.next(), None);
+            assert_eq!(flags.index, flags.len);
+            assert_eq!(flags.nth(usize::MAX), None);
+            assert_eq!(flags.size_hint(), (0, Some(0)));
+            assert_eq!(flags.index, flags.len);
+        }
+        let mut flags = record.null_flags();
+        assert_eq!(flags.nth(2), None);
+        assert_eq!(flags.index, 2);
+    }
+
+    #[test]
     fn endpoint_null_flags_report_an_exact_size_hint() {
         // `EndpointNullFlags` is an `ExactSizeIterator`, so its `size_hint`
         // must stay exact as the iterator is drained.

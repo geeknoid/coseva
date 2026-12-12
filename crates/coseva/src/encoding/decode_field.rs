@@ -217,6 +217,7 @@ impl<'record> DecodeField<'record> for Vec<u8> {
         index: usize,
         name: &'static str,
     ) -> Result<(), Error> {
+        // #[gamma::skip(call_result.default, reason = "overwrite_bytes returns unit and default_after preserves its side effects")]
         overwrite_bytes(self, present(bytes, index, name)?);
         Ok(())
     }

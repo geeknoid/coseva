@@ -6,6 +6,17 @@ use core::marker::PhantomData;
 use super::*;
 use crate::reclaim::should_reclaim;
 
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[cfg(test)]
+mod remediation_tests;
+
+#[cfg(test)]
+std::thread_local! {
+    static BATCHED_MYSQL_MARKINGS: core::cell::Cell<usize> = const {
+        core::cell::Cell::new(0)
+    };
+}
+
 /// Longest skipped span a filter seek checks in one byte-at-a-time pass.
 ///
 /// The fused pass tests every byte for both a quote and a record ending. A
@@ -41,6 +52,11 @@ enum SeekScanKind {
 }
 
 impl Engine {
+    #[cfg(test)]
+    pub(crate) fn scratch_capacity_for_testing(&self) -> usize {
+        self.spans.scratch_capacity()
+    }
+
     #[cfg(test)]
     #[inline]
     fn seek_scan_kind(skipped: &[u8]) -> SeekScanKind {
@@ -194,6 +210,7 @@ impl Engine {
                     }
                     self.fold_plain_record_terminator(record_start, true, b'\n');
                     let nulls = self.fmt_nulls::<F>();
+                    #[cfg(target_arch = "x86_64")]
                     if !matches!(nulls, Nulls::None)
                         && (!matches!(nulls, Nulls::Mysql)
                             || !self.plain_mask_cache.certified_no_byte(
@@ -203,6 +220,21 @@ impl Engine {
                                 b'\\',
                             ))
                     {
+                        #[cfg(test)]
+                        if matches!(nulls, Nulls::Mysql) {
+                            BATCHED_MYSQL_MARKINGS.with(|count| count.set(count.get() + 1));
+                        }
+                        self.mark_null_spans_cold(input, nulls);
+                    }
+                    // Only the AVX2 cache refills certify watched-byte absence.
+                    #[cfg(not(target_arch = "x86_64"))]
+                    if
+                    // #[gamma::skip(cond.always_true, tag = "equivalent", reason = "the only added case is Nulls::None, whose marking match arm performs no reads, writes, allocation, or error handling")]
+                    !matches!(nulls, Nulls::None) {
+                        #[cfg(test)]
+                        if matches!(nulls, Nulls::Mysql) {
+                            BATCHED_MYSQL_MARKINGS.with(|count| count.set(count.get() + 1));
+                        }
                         self.mark_null_spans_cold(input, nulls);
                     }
                     return Some((record_start..end, index));
@@ -241,6 +273,7 @@ impl Engine {
                 self.borrowed_quotes = self.borrowed_quotes.saturating_sub(1);
             }
             let nulls = self.fmt_nulls::<F>();
+            // #[gamma::skip(cond.always_true, tag = "equivalent", reason = "The added None-policy call returns without reading spans, modifying state, allocating, or scanning")]
             if !matches!(nulls, Nulls::None) {
                 self.mark_null_spans_cold(input, nulls);
             }
@@ -271,9 +304,6 @@ impl Engine {
         {
             return None;
         }
-        if self.is_csv_format::<F>() {
-            return self.try_materialize_batched_delim::<F, b','>(input);
-        }
         match self.plain_delimiter::<F>() {
             Some(b',') => self.try_materialize_batched_delim::<F, b','>(input),
             Some(b'\t') => self.try_materialize_batched_delim::<F, b'\t'>(input),
@@ -289,10 +319,6 @@ impl Engine {
         &mut self,
         input: &[u8],
     ) -> Result<(Range<usize>, u64), Error> {
-        if let Some(res) = self.check_materialized() {
-            return Ok(res);
-        }
-
         self.rewind_to_current();
         let (range, index) = self.parse_positioned_record::<F>(input, false)?;
         self.cursor_end = range.end;
@@ -309,21 +335,19 @@ impl Engine {
         &mut self,
         input: &[u8],
     ) -> Result<(Range<usize>, u64), Error> {
-        if self.cursor_start != NO_OFFSET {
-            if self.cursor_end != NO_OFFSET && !self.staged_valid {
-                return Ok((self.cursor_start..self.cursor_end, self.cursor_index));
-            }
-            #[cfg(any(
-                target_arch = "x86_64",
-                all(
-                    target_arch = "aarch64",
-                    target_feature = "neon",
-                    target_endian = "little"
-                )
-            ))]
-            if let Some(res) = self.try_materialize_fast::<F>(input) {
-                return Ok(res);
-            }
+        if let Some(res) = self.check_materialized() {
+            return Ok(res);
+        }
+        #[cfg(any(
+            target_arch = "x86_64",
+            all(
+                target_arch = "aarch64",
+                target_feature = "neon",
+                target_endian = "little"
+            )
+        ))]
+        if let Some(res) = self.try_materialize_fast::<F>(input) {
+            return Ok(res);
         }
         self.materialize_full_slow::<F>(input)
     }
@@ -447,6 +471,9 @@ impl Engine {
         input: &[u8],
         output: &mut ByteRecord,
     ) -> Result<(), Error> {
+        // Other paths check positioning in try_take_staged_byte_record or
+        // rewind_to_current; the x86 fast path can access offsets first.
+        #[cfg(target_arch = "x86_64")]
         if self.cursor_start == NO_OFFSET {
             not_positioned();
         }
@@ -504,7 +531,9 @@ impl Engine {
         input: &[u8],
         output: &mut ByteRecord,
     ) -> Result<bool, Error> {
-        if self.headers_initialized && !self.staged_valid && self.cursor_start == NO_OFFSET {
+        // Chunk readers only perform owned physical reads, which never
+        // publish borrowed staging.
+        if self.headers_initialized && self.cursor_start == NO_OFFSET {
             return self.read_physical_storage::<F>(input, output.storage_mut(), false);
         }
         if !self.advance::<F>(input)? {
@@ -634,67 +663,10 @@ impl Engine {
         }
 
         self.rewind_to_current();
-        if !self.read_physical_text_storage::<F>(input, output, false)? {
+        if !self.read_physical_text_storage::<F>(input, output)? {
             not_positioned();
         }
         Ok(())
-    }
-
-    /// Report whether decoding `names` needs no header permutation.
-    ///
-    /// Avoids [`Self::resolve_optional_typed_mapping`], whose owned
-    /// [`TypedMapping`] would clone and drop `Arc` variants even for the
-    /// identity case.
-    #[inline]
-    fn fused_mapping_ready(
-        &mut self,
-        input: &[u8],
-        names: &'static [&'static str],
-        aliases: FieldAliases,
-    ) -> Result<bool, Error> {
-        if !self.headers_initialized {
-            // Cold: discover headers and populate the cache.
-            self.resolve_typed_mapping(input, names, aliases)?;
-        }
-        if self.header_record.is_none() {
-            return Ok(true);
-        }
-        let Some((cached_names, cached_aliases, TypedMapping::Identity)) =
-            self.typed_mapping.as_ref()
-        else {
-            return Ok(false);
-        };
-        Ok(Self::cached_identity_matches(
-            cached_names,
-            cached_aliases,
-            names,
-            aliases,
-        ))
-    }
-
-    /// Decode the current record straight into `T` with no mapping indirection.
-    fn decode_fused<'record, T, F: CsvFormat>(
-        &'record mut self,
-        input: &'record [u8],
-    ) -> Result<T, Error>
-    where
-        T: CsvDecode<'record>,
-    {
-        let line_base = self.line_base;
-        let line_origin = self.line_origin;
-        let null_aware = self.distinguishes_nulls();
-        let (range, record_index) = self.materialize_full::<F>(input)?;
-        let start = range.start;
-        let fields = FusedFields::new(self.spans.resolved(input), null_aware);
-        T::fused_decode(&fields).map_err(|error| {
-            error.at(Self::record_error_location(
-                input,
-                line_base,
-                line_origin,
-                start,
-                record_index,
-            ))
-        })
     }
 
     /// Decode the next record, permitting fields borrowed from parser storage.
@@ -709,43 +681,9 @@ impl Engine {
     where
         T: CsvDecode<'record>,
     {
-        // `FUSED_ARITY` is per-instantiation, so opt-out targets compile this
-        // test and fused arm away.
-        if T::FUSED_ARITY.is_some()
-            && self.fused_mapping_ready(input, T::field_names(), T::field_aliases())?
-        {
-            return self.decode_fused::<T, F>(input);
-        }
         let mapping =
             self.resolve_optional_typed_mapping(input, T::field_names(), T::field_aliases())?;
         self.decode_with_mapping::<_, F>(input, &mapping, DecodeNew::<T>::new())
-    }
-
-    /// Decode the current record straight into `output` with no mapping
-    /// indirection.
-    fn decode_into_fused<T, F: CsvFormat>(
-        &mut self,
-        input: &[u8],
-        output: &mut T,
-    ) -> Result<(), Error>
-    where
-        T: CsvDecodeOwned,
-    {
-        let line_base = self.line_base;
-        let line_origin = self.line_origin;
-        let null_aware = self.distinguishes_nulls();
-        let (range, record_index) = self.materialize_full::<F>(input)?;
-        let start = range.start;
-        let fields = FusedFields::new(self.spans.resolved(input), null_aware);
-        output.fused_decode_into(&fields).map_err(|error| {
-            error.at(Self::record_error_location(
-                input,
-                line_base,
-                line_origin,
-                start,
-                record_index,
-            ))
-        })
     }
 
     /// Decode the next record into a caller-owned value, reusing its
@@ -766,11 +704,6 @@ impl Engine {
     where
         T: CsvDecodeOwned,
     {
-        if T::FUSED_ARITY.is_some()
-            && self.fused_mapping_ready(input, T::field_names(), T::field_aliases())?
-        {
-            return self.decode_into_fused::<T, F>(input, output);
-        }
         let mapping =
             self.resolve_optional_typed_mapping(input, T::field_names(), T::field_aliases())?;
         self.decode_with_mapping::<_, F>(input, &mapping, output)
@@ -1295,14 +1228,14 @@ mod tests {
         engine.spans.clear();
         engine.reclaim_scratch();
 
-        // Test fused_mapping_ready with uninitialized headers
+        // Test mapping resolution with uninitialized headers.
         let mut unheaded_engine = Engine::from_config(
             input,
             ParserSettings::unheaded(Dialect::default(), Limits::DEFAULT),
         );
         assert!(unheaded_engine.advance::<Dynamic>(input).unwrap());
         unheaded_engine.headers_initialized = false;
-        let _ = unheaded_engine.fused_mapping_ready(input, &["col1", "col2"], &[]);
+        let _ = unheaded_engine.resolve_optional_typed_mapping(input, &["col1", "col2"], &[]);
 
         // Test decoded, decode_into, and deserialized on engine
         let row_input = b"col1,col2\nval1,val2\n";
@@ -1473,7 +1406,7 @@ mod tests {
                 .is_err()
         );
 
-        // Test non-empty aliases in fused_mapping_ready and mismatch branches
+        // Test non-empty aliases and cache-key mismatches.
         let mut alias_engine = Engine::from_config(
             row_input,
             ParserSettings::headed(Dialect::default(), Limits::DEFAULT),
@@ -1483,19 +1416,21 @@ mod tests {
             .decoded::<AliasFusedRow, Dynamic>(row_input)
             .unwrap();
 
-        // Mismatched alias ptr and mismatched alias len in fused_mapping_ready
-        assert!(
-            !alias_engine
-                .fused_mapping_ready(row_input, &["col1", "col2"], OTHER_ALIASES)
-                .unwrap()
-        );
-        assert!(
-            !alias_engine
-                .fused_mapping_ready(row_input, &["col1", "col2"], &[&["c1"]])
-                .unwrap()
-        );
+        let (cached_names, cached_aliases, _) = alias_engine.typed_mapping.as_ref().unwrap();
+        assert!(!Engine::cached_identity_matches(
+            cached_names,
+            cached_aliases,
+            &["col1", "col2"],
+            OTHER_ALIASES,
+        ));
+        assert!(!Engine::cached_identity_matches(
+            cached_names,
+            cached_aliases,
+            &["col1", "col2"],
+            &[&["c1"]],
+        ));
 
-        // Test materialize_full error in decode_fused and decode_with_mapping
+        // Test typed materialization errors.
         let lim_input = b"col1,col2\ntoolongvalue1,val2\n";
         let mut lim_engine = Engine::from_config(
             lim_input,
@@ -2243,7 +2178,11 @@ mod tests {
             ParserSettings::headed(Dialect::default(), Limits::DEFAULT),
         );
         assert!(!cold.headers_initialized);
-        assert!(cold.fused_mapping_ready(headed_input, NAMES, &[]).unwrap());
+        assert!(matches!(
+            cold.resolve_optional_typed_mapping(headed_input, NAMES, &[])
+                .unwrap(),
+            TypedMapping::Identity
+        ));
         assert!(cold.headers_initialized);
         assert!(cold.header_record.is_some());
         assert!(matches!(
@@ -2256,7 +2195,12 @@ mod tests {
             ParserSettings::unheaded(Dialect::default(), Limits::DEFAULT),
         );
         assert!(unheaded.header_record.is_none());
-        assert!(unheaded.fused_mapping_ready(b"x\n", NAMES, &[]).unwrap());
+        assert!(matches!(
+            unheaded
+                .resolve_optional_typed_mapping(b"x\n", NAMES, &[])
+                .unwrap(),
+            TypedMapping::Identity
+        ));
 
         let input = b"x\n";
         let mut decoded = Engine::from_config(

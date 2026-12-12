@@ -7,7 +7,7 @@ use core::ops::{Index, Range};
 use core::str::{self, FromStr};
 
 #[cfg(feature = "serde")]
-use crate::byte_record::MAX_HINTED_FIELDS;
+use crate::byte_record::bounded_sequence_hint;
 use crate::byte_record::{ByteRecord, field_index_out_of_bounds};
 use crate::error::{Error, Location};
 use crate::field_ends::max_field_offset;
@@ -366,7 +366,11 @@ impl TextRecord {
         let index = self.inner.index();
         let rebased = match range.end.checked_add(consumed) {
             Some(end) => range.start + consumed..end,
-            None => range.start.saturating_add(consumed)..range.end.saturating_add(consumed),
+            None => {
+                range.start.saturating_add(consumed)..range.end.saturating_add({
+                    consumed
+                })
+            }
         };
         self.inner.set_location(rebased, index);
     }
@@ -762,6 +766,7 @@ impl DoubleEndedIterator for TextRecordIntoIter {
         if last < self.index {
             return None;
         }
+        // #[gamma::skip(try.propagate_to_unwrap, reason = "last is len - 1 and was checked against the consumed prefix, so get(last) cannot be None")]
         let field = self.record.get(last)?.to_owned();
         self.record.inner.truncate(last);
         Some(field)
@@ -818,7 +823,7 @@ impl<'de> Visitor<'de> for TextRecordVisitor {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<TextRecord, A::Error> {
-        let hinted = seq.size_hint().unwrap_or(0).min(MAX_HINTED_FIELDS);
+        let hinted = bounded_sequence_hint(seq.size_hint());
         let mut record = TextRecord::with_capacity(hinted, 0);
         while seq.next_element_seed(TextFieldSeed(&mut record))?.is_some() {}
         Ok(record)
@@ -890,6 +895,15 @@ mod tests {
         assert_eq!(record.is_null(1), Some(false));
     }
 
+    #[cfg(feature = "serde")]
+    #[test]
+    fn deserializing_an_empty_text_sequence_allocates_no_field_or_byte_storage() {
+        let record: TextRecord = serde_json::from_str("[]").unwrap();
+        assert_eq!(record.byte_capacity(), 0);
+        assert_eq!(record.field_capacity(), 0);
+        assert_eq!(record.len(), 0);
+    }
+
     #[test]
     fn rebasing_saturates_locations_without_changing_fields_or_record_indices() {
         for (range, consumed, expected) in [
@@ -900,6 +914,7 @@ mod tests {
                 usize::MAX - 4..usize::MAX,
             ),
             (usize::MAX - 1..usize::MAX, 2, usize::MAX..usize::MAX),
+            (0..1, usize::MAX, usize::MAX..usize::MAX),
         ] {
             let mut record = TextRecord::new();
             record.push_field("text");

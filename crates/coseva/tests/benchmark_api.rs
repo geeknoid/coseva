@@ -39,6 +39,28 @@ fn long_input() -> Vec<u8> {
 }
 
 #[test]
+#[cfg(feature = "parallel")]
+fn boundary_benchmark_honors_requested_chunking_without_changing_record_counts() {
+    let rows = 127_usize;
+    let input = b"a\n".repeat(rows);
+    for wanted in [1_usize, 2, 3, 7, 128] {
+        let stride = input.len().div_ceil(wanted);
+        let mut starts = std::collections::BTreeSet::from([0]);
+        for target in (stride..input.len()).step_by(stride) {
+            let start = target.div_ceil(2) * 2;
+            if start < input.len() {
+                starts.insert(start);
+            }
+        }
+        assert_eq!(
+            coseva::benchmark::parallel_boundaries(&input, wanted),
+            (starts.len(), u64::try_from(rows).expect("row count")),
+            "wanted {wanted}"
+        );
+    }
+}
+
+#[test]
 fn scan_scalar_counts_every_structural_byte() {
     assert_eq!(scan_scalar(b"a,b\n\"c\"", b',', b'"', b'\n'), 4);
 }

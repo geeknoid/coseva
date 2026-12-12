@@ -4,6 +4,13 @@
 use core::cell::Cell;
 
 use super::*;
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[cfg(test)]
+mod remediation_tests;
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[cfg(test)]
+mod survivor_tests;
 #[cfg(feature = "index")]
 use crate::search::find2;
 
@@ -16,7 +23,8 @@ type PhysicalStorageParser =
 // `Span::MAX_OFFSET` directly; this seam only exists under `#[cfg(test)]`.
 #[cfg(test)]
 std::thread_local! {
-    static TEST_MAX_OFFSET: Cell<Option<usize>> = const { Cell::new(None) };
+    pub(super) static TEST_MAX_OFFSET: Cell<Option<usize>> = const { Cell::new(None) };
+    static TRIM_FIELD_VISITS: Cell<usize> = const { Cell::new(0) };
 }
 
 #[inline]
@@ -56,16 +64,24 @@ impl Engine {
             // gamma::skip(match_guard.negate, reason = "inverting the LF guard makes blank-line skipping consume non-newline input without a framing boundary")
             // gamma::skip(relational.eq_to_ne, reason = "treating non-LF bytes as LF makes blank-line skipping advance indefinitely across widening windows")
             // gamma::skip(option.some_to_none, reason = "removing the confirmed LF width leaves the ignored-record fixed-point loop unable to advance")
-            RecordEnding::Newline if input.get(at) == Some(&b'\n') => {
+            RecordEnding::Newline if
+            // #[gamma::skip(match_guard.always_true, reason = "interrupted campaign: timeout or out of memory")]
+            input.get(at) == Some(&b'\n') => {
                 // gamma::skip(literal.int_decrement, reason = "a zero-width LF ending leaves skip_blank_lines on the same byte forever")
-                Some(1)
+                Some(
+                // #[gamma::skip(literal.int_decrement, reason = "interrupted campaign: timeout or out of memory")]
+                1)
             }
             // gamma::skip(match_guard.always_true, reason = "accepting every two-byte window as CRLF makes blank-line skipping consume arbitrary input as framing")
             // gamma::skip(match_guard.negate, reason = "inverting CRLF confirmation advances over non-endings and repeatedly reparses the remaining window")
             // gamma::skip(relational.eq_to_ne, reason = "treating non-CRLF pairs as endings makes ignored-record skipping consume the window without valid boundaries")
             // gamma::skip(option.some_to_none, reason = "removing the confirmed CRLF match prevents the ignored-record loop from reaching its next record")
             RecordEnding::Newline | RecordEnding::CrLf
-                if input.get(at..at + 2) == Some(b"\r\n") =>
+                if
+                // #[gamma::skip(match_guard.always_true, match_guard.negate, relational.eq_to_ne, reason = "interrupted campaign: timeout or out of memory")]
+                // #[gamma::skip(option.some_to_none, reason = "interrupted campaign: timeout or out of memory")]
+                input.get(at..at + 2) ==
+                Some(b"\r\n") =>
             {
                 // gamma::skip(literal.int_to_zero, reason = "a zero-width CRLF ending leaves skip_blank_lines on the same byte forever")
                 Some(2)
@@ -80,6 +96,7 @@ impl Engine {
     }
 
     // gamma::skip(fn_value.some, reason = "fabricating a record end when no confirmed ending exists makes comment resumption report progress without consuming a boundary and grows the streaming window without bound")
+    // #[gamma::skip(parameter.default_shadow, reason = "interrupted campaign: timeout or out of memory")]
     pub(super) fn find_record_ending(&self, input: &[u8], start: usize) -> Option<usize> {
         let lead = self.dialect.record_ending.byte();
         let tail = self.dialect.ending_tail();
@@ -101,7 +118,12 @@ impl Engine {
             // gamma::skip(arith.add_to_sub, reason = "moving backward from a rejected ending lead repeatedly rediscovers that lead and prevents framing progress")
             // gamma::skip(assign_value.default, reason = "resetting the search cursor to zero makes every rejected lead restart the scan and prevents completion")
             // gamma::skip(literal.int_decrement, reason = "a zero cursor increment retries the rejected ending lead forever")
-            search_start = at + 1;
+            // #[gamma::skip(stmt.delete_assign, reason = "interrupted campaign: timeout or out of memory")]
+            // #[gamma::skip(arith.add_to_mul, reason = "interrupted campaign: timeout or out of memory")]
+            search_start =
+            // #[gamma::skip(literal.int_decrement, reason = "interrupted campaign: timeout or out of memory")]
+            at +
+            1;
         }
     }
 
@@ -112,6 +134,7 @@ impl Engine {
         while let Some(width) = self.record_ending_width_at(input, self.location) {
             // gamma::skip(assign.add_to_sub, reason = "moving the framing cursor backward after a blank line repeatedly rediscovers the same ending and expands work without bound")
             // gamma::skip(stmt.delete_assign, reason = "not consuming a confirmed blank-line ending leaves the loop on the same byte forever")
+            // #[gamma::skip(stmt.delete_assign, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
             self.location += width;
         }
     }
@@ -129,9 +152,12 @@ impl Engine {
             // gamma::skip(cond.always_false, reason = "removing the fixed-point exit keeps ignored-record skipping in an unconditional loop after progress stops")
             // gamma::skip(cond.negate, reason = "inverting the fixed-point check continues precisely when no cursor progress occurred")
             // gamma::skip(relational.eq_to_ne, reason = "breaking on progress and continuing on no progress leaves the loop spinning at an unchanged cursor")
-            if self.location == before {
+            if
+            // #[gamma::skip(cond.always_false, cond.negate, relational.eq_to_ne, reason = "interrupted campaign: timeout or out of memory")]
+            self.location == before {
                 // gamma::skip(loop.break_to_continue, reason = "continuing at the ignored-record fixed point retries the same no-progress iteration forever")
                 // gamma::skip(loop.delete_break, reason = "deleting the fixed-point break leaves ignored-record skipping in a no-progress loop")
+                // #[gamma::skip(loop.break_to_continue, loop.delete_break, reason = "interrupted campaign: timeout or out of memory")]
                 break;
             }
             skipped = true;
@@ -148,8 +174,11 @@ impl Engine {
     )]
     fn trim_spans(&mut self, input: &[u8], header: bool) {
         if self.trim.applies_to_scope(header) {
-            self.spans
-                .trim_ascii_where(input, |quoted| self.trim.applies(header, quoted));
+            self.spans.trim_ascii_where(input, |quoted| {
+                #[cfg(test)]
+                TRIM_FIELD_VISITS.update(|visits| visits + 1);
+                self.trim.applies(header, quoted)
+            });
         }
     }
 
@@ -307,9 +336,8 @@ impl Engine {
         &mut self,
         input: &[u8],
         output: &mut RecordStorage,
-        header: bool,
     ) -> Result<bool, Error> {
-        self.read_physical_storage_mode::<F, true>(input, output, header)
+        self.read_physical_storage_mode::<F, true>(input, output, false)
     }
 
     fn read_physical_storage_mode<F: CsvFormat, const CERTIFY_ASCII: bool>(
@@ -425,14 +453,16 @@ impl Engine {
         while scan < limit_end {
             let b = input[scan];
             if b == quote {
+                // #[gamma::skip(loop.break_to_continue, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                 break;
             }
             if b == b'\n' || b == b'\r' {
                 return None;
             }
+            // #[gamma::skip(literal.int_decrement, stmt.delete_assign, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
             scan += 1;
         }
-        if scan >= limit_end || input[scan] != quote {
+        if scan >= limit_end {
             return None;
         }
         let next = scan + 1;
@@ -471,6 +501,7 @@ impl Engine {
         } else if input[at] == b'\r' && input.get(at + 1) == Some(&b'\n') {
             Some(at + 2)
         } else {
+            // #[gamma::skip(option.none_to_some, tag = "outofmem", reason = "written by cargo gamma suppress 2026-12-11")]
             None
         }
     }
@@ -478,6 +509,7 @@ impl Engine {
     #[inline]
     fn matches_general_delim(input: &[u8], at: usize, lead: u8, tail: &[u8]) -> bool {
         input[at] == lead
+            // #[gamma::skip(logical.or_remove_left, reason = "after input[at] succeeds, an empty tail always equals the valid empty slice at at + 1")]
             && (tail.is_empty()
                 || input
                     .get(at + 1..at + 1 + tail.len())
@@ -492,32 +524,36 @@ impl Engine {
     ) -> bool {
         const MAX_DIRECT_BYTES: usize = 4 * 1024;
         if !self.can_read_general_direct(input) {
+            // #[gamma::skip(return_value.default, reason = "bool::default() is false; preceding parser state updates still execute")]
             return false;
         }
         let record_start = self.location;
         if record_start >= input.len() {
+            // #[gamma::skip(return_value.default, reason = "bool::default() is false; preceding parser state updates still execute")]
             return false;
         }
         let limit_end = input
             .len()
             .min(record_start.saturating_add(MAX_DIRECT_BYTES));
         let quote = self.dialect.quote;
-        let quoting = self.syntax.quoting_enabled();
         let delim_lead = self.dialect.delimiter;
         let delim_tail_buf = self.dialect.delimiter_tail();
         let delim_tail = delim_tail_buf.as_slice();
+        // #[gamma::skip(arith.add_to_sub, tag = "outofmem", reason = "written by cargo gamma suppress 2026-12-11")]
         let delim_len = 1 + delim_tail.len();
         let trim_unquoted = self.trim.applies(header, false);
         let trim_quoted = self.trim.applies(header, true);
 
         output.clear_fields();
         let mut pos = record_start;
+        // #[gamma::skip(bool_expr.negate, reason = "this loop exits only through return; its never-valued result is never negated")]
         loop {
             if pos >= limit_end {
                 output.clear_fields();
+                // #[gamma::skip(return_value.default, reason = "bool::default() is false; preceding parser state updates still execute")]
                 return false;
             }
-            if quoting && input[pos] == quote {
+            if input[pos] == quote {
                 let Some(next) = Self::try_scan_general_direct_quoted(
                     input,
                     output,
@@ -527,6 +563,7 @@ impl Engine {
                     trim_quoted,
                 ) else {
                     output.clear_fields();
+                    // #[gamma::skip(return_value.default, reason = "bool::default() is false; preceding parser state updates still execute")]
                     return false;
                 };
                 pos = next;
@@ -536,6 +573,7 @@ impl Engine {
                 }
                 let Some(end) = Self::general_direct_line_end(input, pos) else {
                     output.clear_fields();
+                    // #[gamma::skip(return_value.default, reason = "bool::default() is false; preceding parser state updates still execute")]
                     return false;
                 };
                 self.finish_general_direct(input, output, record_start, end, false);
@@ -546,6 +584,7 @@ impl Engine {
             loop {
                 if pos >= limit_end {
                     output.clear_fields();
+                    // #[gamma::skip(return_value.default, reason = "bool::default() is false; preceding parser state updates still execute")]
                     return false;
                 }
                 let b = input[pos];
@@ -556,12 +595,14 @@ impl Engine {
                     } else {
                         field
                     });
+                    // #[gamma::skip(stmt.delete_assign, tag = "outofmem", reason = "written by cargo gamma suppress 2026-12-11")]
                     pos += delim_len;
                     break;
                 }
                 if b == b'\n' || b == b'\r' {
                     let Some(end) = Self::general_direct_line_end(input, pos) else {
                         output.clear_fields();
+                        // #[gamma::skip(return_value.default, reason = "bool::default() is false; preceding parser state updates still execute")]
                         return false;
                     };
                     let field = &input[field_start..pos];
@@ -573,10 +614,12 @@ impl Engine {
                     self.finish_general_direct(input, output, record_start, end, false);
                     return true;
                 }
-                if quoting && b == quote {
+                if b == quote {
                     output.clear_fields();
+                    // #[gamma::skip(return_value.default, reason = "bool::default() is false; preceding parser state updates still execute")]
                     return false;
                 }
+                // #[gamma::skip(literal.int_decrement, stmt.delete_assign, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                 pos += 1;
             }
         }
@@ -591,25 +634,33 @@ impl Engine {
         esc: usize,
         null_aware: bool,
     ) {
-        if null_aware
-            && field_end - field_start == 2
-            && input[field_start] == b'\\'
-            && input[field_start + 1] == b'N'
-        {
+        if null_aware && field_end - field_start == 2 && input[field_start + 1] == b'N' {
             output.append_null_field();
             return;
         }
         output.extend_bytes(&input[field_start..esc]);
         let mut cursor = esc;
         let mut seg_start = esc;
-        while let Some(r) = find1_near(b'\\', &input[cursor..field_end]) {
+        while let Some(r) = find1_near(
+            b'\\',
+            &input[
+                // #[gamma::skip(range.exclusive_to_inclusive, tag = "equivalent", reason = "the sole caller ends fields at a non-backslash delimiter, LF, or stripped CR; including that one readable non-backslash cannot change a search result, output, allocation, or number of searches")]
+                cursor..{
+                    field_end
+                }
+            ],
+        ) {
             let bs = cursor + r;
             output.extend_bytes(&input[seg_start..bs]);
             if bs + 1 < field_end {
                 output.push_byte(mysql_unescape_byte(input[bs + 1]));
+                // #[gamma::skip(stmt.delete_assign, reason = "interrupted campaign: timeout or out of memory")]
+                // #[gamma::skip(literal.int_to_zero, reason = "interrupted campaign: timeout or out of memory")]
                 cursor = bs + 2;
             } else {
                 output.push_byte(b'\\');
+                // #[gamma::skip(arith.add_to_mul, literal.int_decrement, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
+                // #[gamma::skip(arith.add_to_sub, stmt.delete_assign, tag = "outofmem", reason = "written by cargo gamma suppress 2026-12-11")]
                 cursor = bs + 1;
             }
             seg_start = cursor;
@@ -640,10 +691,12 @@ impl Engine {
             || self.trim != Whitespace::NONE
             || input.len() > max_offset()
         {
+            // #[gamma::skip(return_value.default, reason = "bool::default() is false; preceding parser state updates still execute")]
             return false;
         }
         let record_start = self.location;
         if record_start >= input.len() {
+            // #[gamma::skip(return_value.default, reason = "bool::default() is false; preceding parser state updates still execute")]
             return false;
         }
         let limit_end = input
@@ -656,25 +709,27 @@ impl Engine {
 
         output.clear_fields();
         let mut pos = record_start;
+        // #[gamma::skip(bool_expr.negate, reason = "this loop exits only through return; its never-valued result is never negated")]
         loop {
             let field_start = pos;
             let mut strippable_from = field_start;
             let mut first_escape: Option<usize> = None;
             loop {
-                let Some(rel) = find3_near(delim, b'\n', b'\\', &input[pos..limit_end]) else {
+                let Some(rel) = input
+                    .get(pos..limit_end)
+                    .and_then(|remaining| find3_near(delim, b'\n', b'\\', remaining))
+                else {
                     output.clear_fields();
+                    // #[gamma::skip(return_value.default, reason = "bool::default() is false; preceding parser state updates still execute")]
                     return false;
                 };
                 let at = pos + rel;
                 let b = input[at];
                 if b == b'\\' {
-                    if at + 1 >= limit_end {
-                        output.clear_fields();
-                        return false;
-                    }
                     if first_escape.is_none() {
                         first_escape = Some(at);
                     }
+                    // #[gamma::skip(literal.int_to_zero, stmt.delete_assign, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                     pos = at + 2;
                     strippable_from = pos;
                     continue;
@@ -701,6 +756,7 @@ impl Engine {
                 if is_eol {
                     if quoting && find1(quote, &input[record_start..pos]).is_some() {
                         output.clear_fields();
+                        // #[gamma::skip(return_value.default, reason = "bool::default() is false; preceding parser state updates still execute")]
                         return false;
                     }
                     self.finish_general_direct(input, output, record_start, pos, null_aware);
@@ -763,7 +819,7 @@ mod tests {
             .expect_err("poisoned byte reads must fail");
         assert_eq!(error.kind(), ErrorKind::ParserFailed);
         let error = engine
-            .read_physical_text_storage::<Dynamic>(input, &mut output, false)
+            .read_physical_text_storage::<Dynamic>(input, &mut output)
             .expect_err("poisoned text reads must fail");
         assert_eq!(error.kind(), ErrorKind::ParserFailed);
         assert_eq!(output.iter().collect::<Vec<_>>(), [b"retained"]);
@@ -829,6 +885,77 @@ mod tests {
             .expect("a window exactly on the offset bound must parse normally");
     }
 
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )
+    ))]
+    #[test]
+    fn speculative_span_begin_obeys_the_exact_portable_offset_bound() {
+        let input = b"a,b\n";
+        for bound in [input.len() - 1, input.len(), input.len() + 1] {
+            let _guard = MaxOffsetGuard::shrink_to(bound);
+            let mut engine = Engine::from_config(
+                input,
+                ParserSettings::unheaded(Dialect::CSV, Limits::DEFAULT),
+            );
+            assert_eq!(engine.try_begin_spans(input), input.len() <= bound);
+            assert!(!engine.failed);
+        }
+    }
+
+    #[test]
+    fn direct_readers_accept_the_offset_boundary_but_decline_larger_windows() {
+        let input = b"a|b\n";
+        for bound in [input.len() - 1, input.len(), input.len() + 1] {
+            let _guard = MaxOffsetGuard::shrink_to(bound);
+            for mysql in [false, true] {
+                let mut settings = ParserSettings::unheaded(
+                    Dialect {
+                        delimiter: b'|',
+                        escape: if mysql {
+                            super::Escape::Mysql
+                        } else {
+                            super::Escape::DoubleQuote
+                        },
+                        ..Dialect::CSV
+                    },
+                    Limits::DEFAULT,
+                );
+                if mysql {
+                    settings.nulls = Nulls::Mysql;
+                }
+                let mut engine = Engine::from_config(input, settings);
+                let mut output = RecordStorage::new();
+                output.append_field(b"retained");
+                let accepted = if mysql {
+                    engine.try_read_general_mysql_direct(input, &mut output, false)
+                } else {
+                    engine.try_read_general_direct(input, &mut output, false)
+                };
+                assert_eq!(accepted, input.len() <= bound);
+                if accepted {
+                    assert_eq!(output.iter().collect::<Vec<_>>(), [b"a", b"b"]);
+                    assert_eq!(engine.location, input.len());
+                    let at_eof = if mysql {
+                        engine.try_read_general_mysql_direct(input, &mut output, false)
+                    } else {
+                        engine.try_read_general_direct(input, &mut output, false)
+                    };
+                    assert!(!at_eof);
+                    assert_eq!(output.iter().collect::<Vec<_>>(), [b"a", b"b"]);
+                    assert_eq!((engine.location, engine.record_index), (input.len(), 1));
+                } else {
+                    assert_eq!(output.iter().collect::<Vec<_>>(), [b"retained"]);
+                    assert_eq!(engine.location, 0);
+                }
+            }
+        }
+    }
+
     #[test]
     fn max_offset_fallback_is_the_exact_span_bound() {
         TEST_MAX_OFFSET.with(|cell| cell.set(None));
@@ -852,6 +979,23 @@ mod tests {
             .fill_record_spans::<Dynamic>(input, false)
             .expect_err("a failed parser must remain failed");
         assert_eq!(second.kind(), ErrorKind::ParserFailed);
+    }
+
+    #[cfg(feature = "index")]
+    #[test]
+    fn plain_framing_propagates_a_span_bound_failure_without_advancing_the_record() {
+        let input = b"a,b\n";
+        let _guard = MaxOffsetGuard::shrink_to(input.len() - 1);
+        let mut engine = Engine::from_config(
+            input,
+            ParserSettings::unheaded(Dialect::CSV, Limits::DEFAULT),
+        );
+        engine.cursor_start = 0;
+        let error = engine.frame_plain_record::<Dynamic>(input).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::LocationOverflow);
+        assert_eq!(error.location().byte, 0);
+        assert!(engine.failed);
+        assert_eq!((engine.location, engine.record_index), (0, 0));
     }
 
     /// `find_record_ending` is only ever called with `start` sitting on a

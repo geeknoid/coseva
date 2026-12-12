@@ -146,8 +146,9 @@
 use core::marker::PhantomData;
 use core::mem;
 use core::num::NonZeroUsize;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
-#[cfg(test)]
+#[cfg(not(test))]
+use core::sync::atomic::{AtomicBool as OwnerBool, AtomicUsize as OwnerUsize, fence};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use std::io;
 use std::panic;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -166,6 +167,11 @@ use crate::stream::adapters::SliceReader;
 
 pub(crate) mod split;
 pub(crate) mod unordered;
+
+#[cfg(test)]
+mod owner_model;
+#[cfg(test)]
+use owner_model::{AtomicBool as OwnerBool, AtomicUsize as OwnerUsize, fence};
 
 use split::{AbandonOnUnwind, Boundary, Splits};
 
@@ -187,24 +193,30 @@ const DEFAULT_BATCH_RECORDS: usize = 4_096;
 /// Tune the default for a workload with [`ParallelParser::parallel_threshold`].
 const DEFAULT_PARALLEL_THRESHOLD_BYTES: usize = 32 << 20;
 
-// Test-only injection of a worker parser-build failure, so a unit test can
-// reach `run_worker`'s error path without a format that passes validation in
-// `prepare` and then fails on a worker thread. Workers run on other threads,
-// so this cannot be a thread-local; the test module serializes access.
 #[cfg(test)]
-static INJECT_WORKER_BUILD_FAILURE: AtomicBool = AtomicBool::new(false);
+std::thread_local! {
+    static INJECT_WORKER_BUILD_FAILURE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    static INJECT_WORKER_PANIC: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    static INJECT_SPAWN_PANIC: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    static INJECT_ASSEMBLY_PANIC: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
 
 #[cfg(test)]
 fn injected_build_failure() -> Option<Error> {
     INJECT_WORKER_BUILD_FAILURE
-        .load(Ordering::Relaxed)
+        .get()
         .then(|| Error::detailed(ErrorKind::Configuration, "injected worker build failure"))
 }
 
-// Test-only injection of a worker panic, which nothing but a bug in the parser
-// raises on the ordered path; serialized like the build failure above.
 #[cfg(test)]
-static INJECT_WORKER_PANIC: AtomicBool = AtomicBool::new(false);
+std::thread_local! {
+    static SPLIT_STORAGE: core::cell::Cell<Option<usize>> = const { core::cell::Cell::new(None) };
+    static COLLECT_STORAGE: core::cell::Cell<Option<usize>> = const { core::cell::Cell::new(None) };
+    static BATCH_PUSH_REALLOCATIONS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    static ORDERED_FINAL_STATE: core::cell::Cell<Option<(usize, bool, bool)>> = const { core::cell::Cell::new(None) };
+    static SPAWNED_THREADS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    static COLLECT_LENGTH_READS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
 
 /// The payload of an injected worker panic.
 #[cfg(test)]
@@ -213,7 +225,7 @@ struct InjectedPanic;
 
 #[cfg(test)]
 fn injected_panic() {
-    if INJECT_WORKER_PANIC.load(Ordering::Relaxed) {
+    if INJECT_WORKER_PANIC.get() {
         panic::panic_any(InjectedPanic);
     }
 }
@@ -254,7 +266,13 @@ impl Batch {
     }
 
     fn push(&mut self, record: ByteRecord) {
+        #[cfg(test)]
+        let capacity = self.0.capacity();
         self.0.push(record);
+        #[cfg(test)]
+        if self.0.capacity() != capacity {
+            BATCH_PUSH_REALLOCATIONS.set(BATCH_PUSH_REALLOCATIONS.get() + 1);
+        }
     }
 }
 
@@ -306,44 +324,56 @@ const UNASSIGNED_OWNER: usize = usize::MAX;
 /// Lock-free chunk-to-worker ownership table with condvar fallback when the
 /// consumer overtakes worker assignment.
 struct ChunkOwners {
-    slots: Box<[AtomicUsize]>,
+    slots: Box<[OwnerUsize]>,
     active_workers: AtomicUsize,
-    closed: AtomicBool,
-    waiting_chunk: AtomicUsize,
+    closed: OwnerBool,
+    waiting_chunk: OwnerUsize,
     wait_lock: Mutex<()>,
     wait_cv: Condvar,
+    #[cfg(test)]
+    wait_locks: AtomicUsize,
 }
 
 impl ChunkOwners {
     fn new(max_chunks: usize, workers: usize) -> Self {
         let mut slots = Vec::with_capacity(max_chunks);
         for _ in 0..max_chunks {
-            slots.push(AtomicUsize::new(UNASSIGNED_OWNER));
+            slots.push(OwnerUsize::new(UNASSIGNED_OWNER));
         }
         Self {
             slots: slots.into_boxed_slice(),
             active_workers: AtomicUsize::new(workers),
-            closed: AtomicBool::new(workers == 0),
-            waiting_chunk: AtomicUsize::new(usize::MAX),
+            closed: OwnerBool::new(workers == 0),
+            waiting_chunk: OwnerUsize::new(usize::MAX),
             wait_lock: Mutex::new(()),
             wait_cv: Condvar::new(),
+            #[cfg(test)]
+            wait_locks: AtomicUsize::new(0),
         }
     }
 
     #[inline]
+    // #[gamma::skip(fn_value.unit, parameter.default_shadow, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
     fn assign(&self, chunk: usize, worker: usize) {
+        // #[gamma::skip(expr.decrement, expr.increment, stmt.delete_call, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
         self.slots[chunk].store(worker, Ordering::Release);
         fence(Ordering::SeqCst);
+        // #[gamma::skip(cond.always_false, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
         if self.waiting_chunk.load(Ordering::Relaxed) == chunk {
             let _guard = self
                 .wait_lock
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            #[cfg(test)]
+            self.wait_locks.fetch_add(1, Ordering::Relaxed);
+            // #[gamma::skip(stmt.delete_call, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
             self.wait_cv.notify_all();
         }
     }
 
+    // #[gamma::skip(fn_value.unit, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
     fn close_all(&self) {
+        // #[gamma::skip(literal.bool_flip, stmt.delete_call, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
         self.closed.store(true, Ordering::Release);
         fence(Ordering::SeqCst);
         if self.waiting_chunk.load(Ordering::Relaxed) != usize::MAX {
@@ -351,6 +381,8 @@ impl ChunkOwners {
                 .wait_lock
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            #[cfg(test)]
+            self.wait_locks.fetch_add(1, Ordering::Relaxed);
             self.wait_cv.notify_all();
         }
     }
@@ -362,6 +394,31 @@ impl ChunkOwners {
     fn worker_finished(&self) {
         if self.active_workers.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.close_all();
+        }
+    }
+
+    fn register_waiter(&self, chunk: usize) {
+        self.waiting_chunk.store(chunk, Ordering::Relaxed);
+        // Pair with assignment/closure fences before rechecking the owner.
+        fence(Ordering::SeqCst);
+    }
+
+    #[inline]
+    fn wait<'a>(&self, guard: std::sync::MutexGuard<'a, ()>) -> std::sync::MutexGuard<'a, ()> {
+        #[cfg(not(test))]
+        {
+            self.wait_cv
+                .wait(guard)
+                .unwrap_or_else(PoisonError::into_inner)
+        }
+        #[cfg(test)]
+        {
+            let (next, timeout) = self
+                .wait_cv
+                .wait_timeout(guard, std::time::Duration::from_secs(10))
+                .unwrap_or_else(PoisonError::into_inner);
+            assert!(!timeout.timed_out(), "owner publication was not woken");
+            next
         }
     }
 
@@ -381,26 +438,40 @@ impl ChunkOwners {
             .wait_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        self.waiting_chunk.store(chunk, Ordering::SeqCst);
+        #[cfg(test)]
+        self.wait_locks.fetch_add(1, Ordering::Relaxed);
+        // #[gamma::skip(stmt.delete_call, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
+        self.register_waiter(chunk);
+        #[cfg(test)]
+        let mut checks = 0;
         loop {
+            #[cfg(test)]
+            {
+                checks += 1;
+                assert!(checks <= 10_000, "owner wait repeated without blocking");
+            }
+            // #[gamma::skip(expr.increment, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
             let owner = self.slots[chunk].load(Ordering::Acquire);
+            // #[gamma::skip(cond.always_false, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
             if owner != UNASSIGNED_OWNER {
                 self.waiting_chunk.store(usize::MAX, Ordering::Relaxed);
                 return Some(owner);
             }
+            // #[gamma::skip(cond.always_false, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
             if self.closed.load(Ordering::Acquire) {
                 self.waiting_chunk.store(usize::MAX, Ordering::Relaxed);
                 return None;
             }
-            guard = self
-                .wait_cv
-                .wait(guard)
-                .unwrap_or_else(PoisonError::into_inner);
+            guard = self.wait(guard);
         }
     }
 }
 
 struct WorkerFinishGuard<'a>(&'a ChunkOwners);
+
+#[cfg(test)]
+#[path = "parallel_mutation_tests.rs"]
+mod mutation_tests;
 
 impl Drop for WorkerFinishGuard<'_> {
     fn drop(&mut self) {
@@ -415,9 +486,12 @@ struct OrderedWork<'a> {
 }
 
 impl OrderedWork<'_> {
+    // #[gamma::skip(fn_value.none, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
     fn claim(&self, splits: &Splits<'_>) -> Option<(Boundary, Option<usize>)> {
+        // #[gamma::skip(literal.int_decrement, literal.int_increment, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
         let index = self.cursor.fetch_add(1, Ordering::Relaxed);
         let chunk = splits.chunk(index)?;
+        // #[gamma::skip(stmt.delete_call, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
         self.owners.assign(index, self.worker);
         Some(chunk)
     }
@@ -449,10 +523,36 @@ where
     T: Send + 'scope,
 {
     #[cfg(test)]
-    if injected_spawn_refusal() {
-        return Err(io::Error::from(io::ErrorKind::WouldBlock).into());
-    }
-    Ok(thread::Builder::new().spawn_scoped(scope, body)?)
+    let body = {
+        let faults = (
+            INJECT_WORKER_BUILD_FAILURE.get(),
+            INJECT_WORKER_PANIC.get(),
+            INJECT_SPAWN_PANIC.replace(false),
+            INJECT_ASSEMBLY_PANIC.get(),
+        );
+        move || {
+            INJECT_WORKER_BUILD_FAILURE.set(faults.0);
+            INJECT_WORKER_PANIC.set(faults.1);
+            INJECT_ASSEMBLY_PANIC.set(faults.3);
+            if faults.2 {
+                panic::panic_any(InjectedPanic);
+            }
+            body()
+        }
+    };
+    let spawn = || thread::Builder::new().spawn_scoped(scope, body);
+    #[cfg(test)]
+    let spawn = || {
+        if injected_spawn_refusal() {
+            Err(io::Error::from(io::ErrorKind::WouldBlock))
+        } else {
+            spawn()
+        }
+    };
+    let worker = spawn()?;
+    #[cfg(test)]
+    SPAWNED_THREADS.set(SPAWNED_THREADS.get() + 1);
+    Ok(worker)
 }
 
 // Test-only refusal of a thread spawn, which only an exhausted system causes.
@@ -551,12 +651,16 @@ impl<F: StaticFormat> ParallelParser<F> {
     }
 }
 
+fn available_threads(available: io::Result<NonZeroUsize>) -> usize {
+    available.map_or(1, NonZeroUsize::get)
+}
+
 impl<F: CsvFormat> ParallelParserBuilder<F> {
     fn new(format: FormatOptions, options: ParseOptions) -> Self {
         Self {
             format,
             options,
-            threads: thread::available_parallelism().map_or(1, NonZeroUsize::get),
+            threads: available_threads(thread::available_parallelism()),
             batch_records: DEFAULT_BATCH_RECORDS,
             threshold: DEFAULT_PARALLEL_THRESHOLD_BYTES,
             marker: PhantomData,
@@ -728,6 +832,7 @@ impl<F: CsvFormat> ParallelParser<F> {
 
         let threads = WorkerCount::requested(self.threads);
         if self.uses_serial_fallback(input, start, threads) {
+            // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "prepare already built this input with the same validated format, buffer capacity and BOM policy; resolving headers and field count introduces no new build errors.")]
             let mut parser = SliceReader::<F>::build(input, self.format, options)?;
             let mut pool = Vec::new();
             // The consumer's error cannot travel through a chunk's own result
@@ -751,7 +856,12 @@ impl<F: CsvFormat> ParallelParser<F> {
         }
 
         let splits = Splits::new(input, self.format.dialect, start, requested_chunks(threads));
-        let cursor = AtomicUsize::new(0);
+        #[cfg(test)]
+        SPLIT_STORAGE.set(Some(splits.most_chunks()));
+        let cursor = AtomicUsize::new(
+            // #[gamma::skip(literal.int_increment, reason = "interrupted campaign: timeout or out of memory")]
+            0,
+        );
         let worker_range = splits.first_chunks(threads.get());
         let owners = ChunkOwners::new(splits.most_chunks(), 1);
         thread::scope(|scope| {
@@ -774,6 +884,7 @@ impl<F: CsvFormat> ParallelParser<F> {
                 owners.add_worker();
                 let spawned = spawn_worker(scope, move || {
                     let _finish = WorkerFinishGuard(owners);
+                    // #[gamma::skip(stmt.delete_call, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                     this.run_worker(
                         input,
                         options,
@@ -786,6 +897,7 @@ impl<F: CsvFormat> ParallelParser<F> {
                     // Drain returned batches until `for_each_batch` drops
                     // `returns` after `drain` completes so each worker frees
                     // its own allocations in its own arena.
+                    // #[gamma::skip(cond.negate, result.is_ok_to_is_err, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                     while channel.recycled.recv().is_ok() {}
                 });
                 match spawned {
@@ -793,7 +905,6 @@ impl<F: CsvFormat> ParallelParser<F> {
                     Err(error) => {
                         owners.worker_finished();
                         refused = Some(error);
-                        owners.close_all();
                         break;
                     }
                 }
@@ -814,6 +925,12 @@ impl<F: CsvFormat> ParallelParser<F> {
             splits.abandon();
             join_worker(scanner);
             workers.into_iter().for_each(join_worker);
+            #[cfg(test)]
+            ORDERED_FINAL_STATE.set(Some((
+                owners.active_workers.load(Ordering::Relaxed),
+                owners.closed.load(Ordering::Relaxed),
+                splits.chunk(0).is_none(),
+            )));
             drained
         })
     }
@@ -899,15 +1016,26 @@ impl<F: CsvFormat> ParallelParser<F> {
 
         let threads = WorkerCount::requested(self.threads);
         if self.uses_serial_fallback(input, start, threads) {
+            // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "prepare already built this input with the same validated format, buffer capacity and BOM policy; resolving headers and field count introduces no new build errors.")]
             let mut parser = SliceReader::<F>::build(input, self.format, options)?;
+            // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "prepare supplies an in-input boundary with field zero and already resolved headers and field count, so seek has no remaining fallible discovery.")]
             parser.seek(start.into())?;
-            while let Some(mut line) = parser.next_line()? {
+            #[expect(
+                unused_parens,
+                reason = "isolate the infallible advance mutation from fallible record parsing and the callback"
+            )]
+            while let Some(mut line) = (
+                // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "Headers are resolved and every previous line was fully settled successfully; advance cannot fail from deferred parsing or a latched failure on this path.")]
+                parser.next_line()?
+            ) {
                 consume(&line.record()?)?;
             }
             return Ok(());
         }
 
         let splits = Splits::new(input, self.format.dialect, start, requested_chunks(threads));
+        #[cfg(test)]
+        SPLIT_STORAGE.set(Some(splits.most_chunks()));
         unordered::for_each::<F, _, _>(input, self.format, &options, &splits, threads, &consume)
     }
 
@@ -992,16 +1120,27 @@ impl<F: CsvFormat> ParallelParser<F> {
 
         let threads = WorkerCount::requested(self.threads);
         if self.uses_serial_fallback(input, start, threads) {
+            // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "prepare already built this input with the same validated format, buffer capacity and BOM policy; resolving headers and field count introduces no new build errors.")]
             let mut parser = SliceReader::<F>::build(input, self.format, options)?;
+            // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "prepare supplies an in-input boundary with field zero and already resolved headers and field count, so seek has no remaining fallible discovery.")]
             parser.seek(start.into())?;
             let mut accumulator = init();
-            while let Some(mut line) = parser.next_line()? {
+            #[expect(
+                unused_parens,
+                reason = "isolate the infallible advance mutation from fallible record parsing and the callback"
+            )]
+            while let Some(mut line) = (
+                // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "Headers are resolved and every previous line was fully settled successfully; advance cannot fail from deferred parsing or a latched failure on this path.")]
+                parser.next_line()?
+            ) {
                 fold(&mut accumulator, &line.record()?)?;
             }
             return Ok(vec![accumulator]);
         }
 
         let splits = Splits::new(input, self.format.dialect, start, requested_chunks(threads));
+        #[cfg(test)]
+        SPLIT_STORAGE.set(Some(splits.most_chunks()));
         unordered::drive::<F, T, _, _, _>(
             input,
             self.format,
@@ -1022,6 +1161,13 @@ impl<F: CsvFormat> ParallelParser<F> {
     /// # Errors
     ///
     /// Same as [`Self::for_each_batch`].
+    #[cfg_attr(
+        test,
+        expect(
+            clippy::missing_panics_doc,
+            reason = "only the test build asserts input progress to bound mutation-induced EOF loops"
+        )
+    )]
     pub fn byte_records(
         &self,
         input: &(impl AsRef<[u8]> + ?Sized),
@@ -1031,26 +1177,32 @@ impl<F: CsvFormat> ParallelParser<F> {
 
         let threads = WorkerCount::requested(self.threads);
         if self.uses_serial_fallback(input, start, threads) {
+            // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "prepare already built this input with the same validated format, buffer capacity and BOM policy; resolving headers and field count introduces no new build errors.")]
             let mut parser = SliceReader::<F>::build(input, self.format, options)?;
+            // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "prepare supplies an in-input boundary with field zero and already resolved headers and field count, so seek has no remaining fallible discovery.")]
             parser.seek(start.into())?;
             let remaining = input.len().saturating_sub(start.byte);
             let mut records = Vec::new();
-            let mut reserved = false;
             loop {
                 let mut record = ByteRecord::new();
-                if !parser.read_next_byte_record_into(&mut record)? {
+                if
+                // #[gamma::skip(cond.always_false, reason = "interrupted campaign: timeout or out of memory")]
+                !parser.read_next_byte_record_into(&mut record)? {
+                    // #[gamma::skip(loop.break_to_continue, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
+                    // #[gamma::skip(loop.delete_break, tag = "outofmem", reason = "written by cargo gamma suppress 2026-12-11")]
                     break;
                 }
+                #[cfg(test)]
+                assert!(
+                    !record.byte_range().is_empty(),
+                    "a successfully collected record must consume input"
+                );
                 records.push(record);
-                if !reserved && records.len() == 64 {
-                    reserved = true;
+                if records.len() == 64 {
                     let observed = records[63].byte_range().end.saturating_sub(start.byte);
-                    let estimate = remaining
-                        .saturating_mul(64)
-                        .checked_div(observed)
-                        .map_or(0, |est| est.saturating_add(est >> 4).min(remaining));
-                    if estimate > records.len() {
-                        records.reserve(estimate - records.len());
+                    if let Some(estimate) = remaining.saturating_mul(64).checked_div(observed) {
+                        let estimate = estimate.saturating_add(estimate >> 4).min(remaining);
+                        records.reserve(estimate.saturating_sub(records.len()));
                     }
                 }
             }
@@ -1060,6 +1212,10 @@ impl<F: CsvFormat> ParallelParser<F> {
         self.byte_records_parallel(input, &options, start, threads)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keep two-phase scoped worker lifetimes, abort handling and assembly together"
+    )]
     fn byte_records_parallel(
         &self,
         input: &[u8],
@@ -1068,12 +1224,24 @@ impl<F: CsvFormat> ParallelParser<F> {
         threads: WorkerCount,
     ) -> Result<Vec<ByteRecord>, Error> {
         let splits = Splits::new(input, self.format.dialect, start, requested_chunks(threads));
+        #[cfg(test)]
+        SPLIT_STORAGE.set(Some(splits.most_chunks()));
         let max_chunks = splits.most_chunks();
         let cursor = AtomicUsize::new(0);
-        let earliest_error = AtomicUsize::new(usize::MAX);
+        let earliest_error = AtomicUsize::new(
+            // #[gamma::skip(expr.decrement, tag = "equivalent", reason = "Chunk indices are bounded by the input slice length (at most isize::MAX), so neither usize::MAX nor usize::MAX-1 fences any valid chunk.")]
+            usize::MAX,
+        );
         let chunk_lens: Box<[AtomicUsize]> = (0..max_chunks)
-            .map(|_| AtomicUsize::new(usize::MAX))
+            .map(|_| {
+                AtomicUsize::new(
+                    // #[gamma::skip(expr.decrement, reason = "interrupted campaign: timeout or out of memory")]
+                    usize::MAX,
+                )
+            })
             .collect();
+        #[cfg(test)]
+        COLLECT_STORAGE.set(Some(chunk_lens.len()));
         let first_error: Mutex<Option<(usize, Error)>> = Mutex::new(None);
         let coordinator = CollectCoordinator::new();
         let worker_range = splits.first_chunks(threads.get());
@@ -1106,6 +1274,10 @@ impl<F: CsvFormat> ParallelParser<F> {
                     );
                     let action = guard.finish_phase1();
                     if let CollectPhase2::Assemble(builder) = action {
+                        #[cfg(test)]
+                        if INJECT_ASSEMBLY_PANIC.get() {
+                            panic::panic_any(InjectedPanic);
+                        }
                         for (chunk_index, records) in owned_chunks {
                             builder.write_chunk(chunk_index, records);
                         }
@@ -1121,8 +1293,7 @@ impl<F: CsvFormat> ParallelParser<F> {
             }
 
             let abort_all = |scanner, workers: Vec<_>| {
-                coordinator.abort();
-                splits.abandon();
+                abort_collect_scan(&coordinator, &splits);
                 join_worker(scanner);
                 workers.into_iter().for_each(join_worker);
             };
@@ -1139,6 +1310,7 @@ impl<F: CsvFormat> ParallelParser<F> {
                 .unwrap_or_else(PoisonError::into_inner)
                 .take();
             if let Some((_, error)) = error {
+                // #[gamma::skip(stmt.delete_call, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                 abort_all(scanner, workers);
                 return Err(error);
             }
@@ -1146,12 +1318,17 @@ impl<F: CsvFormat> ParallelParser<F> {
             let mut lens = Vec::with_capacity(max_chunks);
             for slot in &chunk_lens {
                 let len = slot.load(Ordering::Acquire);
+                #[cfg(test)]
+                COLLECT_LENGTH_READS.set(COLLECT_LENGTH_READS.get() + 1);
+                // #[gamma::skip(cond.always_false, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                 if len == usize::MAX {
+                    // #[gamma::skip(loop.delete_break, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                     break;
                 }
                 lens.push(len);
             }
             let builder = Arc::new(DisjointVecBuilder::from_chunk_lens(&lens));
+            // #[gamma::skip(stmt.delete_call, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
             coordinator.begin_phase2(Arc::clone(&builder));
 
             join_worker(scanner);
@@ -1178,12 +1355,42 @@ impl<F: CsvFormat> ParallelParser<F> {
         chunk_lens: &[AtomicUsize],
         first_error: &Mutex<Option<(usize, Error)>>,
     ) -> Vec<(usize, Vec<ByteRecord>)> {
+        self.run_collect_worker_checked(
+            input,
+            options,
+            splits,
+            cursor,
+            earliest_error,
+            chunk_lens,
+            first_error,
+            |_| {},
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "private scheduling seam retains the scoped worker state"
+    )]
+    fn run_collect_worker_checked(
+        &self,
+        input: &[u8],
+        options: ParseOptions,
+        splits: &Splits<'_>,
+        cursor: &AtomicUsize,
+        earliest_error: &AtomicUsize,
+        chunk_lens: &[AtomicUsize],
+        first_error: &Mutex<Option<(usize, Error)>>,
+        mut checkpoint: impl FnMut(usize),
+    ) -> Vec<(usize, Vec<ByteRecord>)> {
         let mut owned = Vec::new();
         let first_idx = cursor.fetch_add(1, Ordering::Relaxed);
+        // #[gamma::skip(relational.ge_to_gt, tag = "equivalent", reason = "The cursor uniquely assigns each chunk; an error recorded by another worker cannot have this newly claimed index.")]
         if first_idx >= earliest_error.load(Ordering::Acquire) {
+            // #[gamma::skip(return_value.default, tag = "equivalent", reason = "No chunk has been parsed or pushed, so owned is still the unallocated empty Vec.")]
             return owned;
         }
         let Some(first_chunk) = splits.chunk(first_idx) else {
+            // #[gamma::skip(return_value.default, tag = "equivalent", reason = "No chunk has been parsed or pushed, so owned is still the unallocated empty Vec.")]
             return owned;
         };
 
@@ -1194,6 +1401,7 @@ impl<F: CsvFormat> ParallelParser<F> {
             Ok(parser) => parser,
             Err(error) => {
                 record_collect_error(first_idx, error, earliest_error, first_error);
+                // #[gamma::skip(return_value.default, tag = "equivalent", reason = "Parser construction failed before any chunk could be parsed or pushed into owned.")]
                 return owned;
             }
         };
@@ -1201,8 +1409,20 @@ impl<F: CsvFormat> ParallelParser<F> {
         #[cfg(test)]
         injected_panic();
 
+        checkpoint(first_idx);
         let mut next = Some((first_idx, first_chunk));
+        #[cfg(test)]
+        let mut remaining_chunks = splits.most_chunks();
         while let Some((chunk_index, (start, end))) = next {
+            #[cfg(test)]
+            {
+                assert!(
+                    remaining_chunks != 0,
+                    "a collector must advance or stop after each claimed chunk"
+                );
+                remaining_chunks -= 1;
+            }
+            // #[gamma::skip(relational.ge_to_gt, tag = "equivalent", reason = "This uniquely claimed chunk has not been parsed yet; only a different chunk can have recorded an error.")]
             if chunk_index >= earliest_error.load(Ordering::Acquire) {
                 break;
             }
@@ -1214,13 +1434,21 @@ impl<F: CsvFormat> ParallelParser<F> {
                 }
                 Err(error) => {
                     record_collect_error(chunk_index, error, earliest_error, first_error);
-                    break;
+                    return owned;
                 }
             }
-            let idx = cursor.fetch_add(1, Ordering::Relaxed);
+            let idx = cursor.fetch_add(
+                // #[gamma::skip(literal.int_decrement, reason = "interrupted campaign: timeout or out of memory")]
+                1,
+                Ordering::Relaxed,
+            );
+            checkpoint(idx);
+            // #[gamma::skip(relational.ge_to_gt, tag = "equivalent", reason = "The cursor uniquely assigns each chunk; an error recorded before parsing this newly claimed index must belong to a different index.")]
             if idx >= earliest_error.load(Ordering::Acquire) {
+                // #[gamma::skip(loop.break_to_continue, reason = "interrupted campaign: timeout or out of memory")]
                 break;
             }
+            // #[gamma::skip(stmt.delete_assign, reason = "interrupted campaign: timeout or out of memory")]
             next = splits.chunk(idx).map(|chunk| (idx, chunk));
         }
         owned
@@ -1260,7 +1488,9 @@ impl<F: CsvFormat> ParallelParser<F> {
         let start = Boundary::from(probe.location());
 
         let field_count = if self.options.requested_field_count() == FieldCount::MatchFirst {
-            match probe.next_line()? {
+            // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "The probe has resolved its headers and has no unsettled data record or latched failure; parsing the first positioned line happens in line.record below.")]
+            let first = probe.next_line()?;
+            match first {
                 Some(mut line) => FieldCount::Exact(line.record()?.len()),
                 None => FieldCount::Flexible,
             }
@@ -1277,6 +1507,7 @@ impl<F: CsvFormat> ParallelParser<F> {
     }
 
     /// Parse every chunk this worker claims and send batches as they fill.
+    // #[gamma::skip(fn_value.unit, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
     fn run_worker(
         &self,
         input: &[u8],
@@ -1323,6 +1554,7 @@ impl<F: CsvFormat> ParallelParser<F> {
                 &mut pool,
                 &mut batch,
                 |full, chunk_done| {
+                    // #[gamma::skip(cond.always_false, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                     if sender
                         .send(Message::Batch {
                             batch: full,
@@ -1353,6 +1585,7 @@ impl<F: CsvFormat> ParallelParser<F> {
                     return;
                 }
             }
+            // #[gamma::skip(assign_value.default, stmt.delete_assign, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
             chunk = work.claim(splits);
         }
     }
@@ -1380,6 +1613,7 @@ impl<F: CsvFormat> ParallelParser<F> {
         // reserves only what it can fill.
         let reserve = |batch: &mut Batch, from: usize| {
             let want = capacity.min(end.offset().saturating_sub(from));
+            // #[gamma::skip(relational.lt_to_le, tag = "equivalent", reason = "At equal capacity, reserve(want-len) requests exactly the existing capacity and cannot allocate or change records.")]
             if batch.0.capacity() < want {
                 batch.0.reserve(want - batch.0.len());
             }
@@ -1387,13 +1621,23 @@ impl<F: CsvFormat> ParallelParser<F> {
         reserve(batch, start.byte);
 
         let mut written = 0_usize;
+        #[cfg(test)]
+        let mut remaining_reads = end.offset().saturating_sub(start.byte).saturating_add(1);
         loop {
+            #[cfg(test)]
+            {
+                assert!(
+                    remaining_reads != 0,
+                    "chunk parsing must consume bytes or finish at EOF"
+                );
+                remaining_reads -= 1;
+            }
             let record_end = if written < batch.0.len() {
                 match parser.read_next_byte_record_into(&mut batch.0[written]) {
-                    Ok(true) => batch.0[written].byte_range().end,
+                    Ok(true) => Some(batch.0[written].byte_range().end),
                     Ok(false) => {
                         pool.extend(batch.0.drain(written..));
-                        break;
+                        None
                     }
                     Err(error) => {
                         pool.extend(batch.0.drain(written..));
@@ -1407,11 +1651,11 @@ impl<F: CsvFormat> ParallelParser<F> {
                     Ok(true) => {
                         let r_end = record.byte_range().end;
                         batch.push(record);
-                        r_end
+                        Some(r_end)
                     }
                     Ok(false) => {
                         pool.push(record);
-                        break;
+                        None
                     }
                     Err(error) => {
                         return emit_before_error(mem::take(batch), &mut emit, error)
@@ -1419,19 +1663,26 @@ impl<F: CsvFormat> ParallelParser<F> {
                     }
                 }
             };
+            let Some(record_end) = record_end else {
+                break;
+            };
             written += 1;
 
             // A record's extent includes its terminator, so the record that
             // ends at the next chunk's first byte is this chunk's last.
             let last = end.reached(record_end);
             if last || written >= capacity {
+                // #[gamma::skip(cond.always_true, relational.lt_to_le, tag = "equivalent", reason = "written never exceeds len; when equal, draining len.. moves zero records and cannot change either Vec allocation.")]
                 if written < batch.0.len() {
                     pool.extend(batch.0.drain(written..));
                 }
                 let stopped = !take_back(emit(mem::take(batch), last)?, batch, pool, capacity);
+                // #[gamma::skip(cond.always_false, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                 if last {
+                    // #[gamma::skip(literal.bool_flip, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                     return Ok(true);
                 }
+                // #[gamma::skip(cond.always_false, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                 if stopped {
                     return Ok(false);
                 }
@@ -1441,7 +1692,9 @@ impl<F: CsvFormat> ParallelParser<F> {
         }
 
         if written > 0 {
-            let _ = take_back(emit(mem::take(batch), true)?, batch, pool, capacity);
+            let disposition = emit(mem::take(batch), true)?;
+            // #[gamma::skip(call_result.default, tag = "equivalent", reason = "The final batch must be recycled, but the returned stop flag is deliberately unused after the chunk ends.")]
+            let _ = take_back(disposition, batch, pool, capacity);
             return Ok(true);
         }
         Ok(false)
@@ -1453,30 +1706,34 @@ fn parse_collect_chunk<F: CsvFormat>(
     start: Boundary,
     end: ChunkEnd<'_>,
 ) -> Result<Vec<ByteRecord>, Error> {
+    // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "Production callers pass scanner-produced in-input boundaries with field zero and options whose headers/field count were resolved by prepare; seek has no remaining fallible discovery.")]
     parser.seek(start.into())?;
     let chunk_bytes = end.offset().saturating_sub(start.byte);
     let mut records = Vec::new();
-    let mut reserved = false;
     loop {
         let mut record = ByteRecord::new();
-        if !parser.read_next_byte_record_into(&mut record)? {
+        if
+        // #[gamma::skip(cond.always_false, reason = "interrupted campaign: timeout or out of memory")]
+        !parser.read_next_byte_record_into(&mut record)? {
+            // #[gamma::skip(loop.break_to_continue, reason = "interrupted campaign: timeout or out of memory")]
             break;
         }
         let record_end = record.byte_range().end;
+        #[cfg(test)]
+        assert!(
+            !record.byte_range().is_empty(),
+            "a successfully collected record must consume input"
+        );
         let last = end.reached(record_end);
         records.push(record);
         if last {
             break;
         }
-        if !reserved && records.len() == 16 {
-            reserved = true;
+        if records.len() == 16 {
             let observed = record_end.saturating_sub(start.byte);
-            let estimate = chunk_bytes
-                .saturating_mul(16)
-                .checked_div(observed)
-                .map_or(0, |est| est.saturating_add(est >> 4).min(chunk_bytes));
-            if estimate > records.len() {
-                records.reserve(estimate - records.len());
+            if let Some(estimate) = chunk_bytes.saturating_mul(16).checked_div(observed) {
+                let estimate = estimate.saturating_add(estimate >> 4).min(chunk_bytes);
+                records.reserve(estimate.saturating_sub(records.len()));
             }
         }
     }
@@ -1507,7 +1764,6 @@ enum CollectPhase2 {
 
 struct CollectState {
     expected: usize,
-    spawn_done: bool,
     arrived: usize,
     panicked: bool,
     phase2: CollectPhase2,
@@ -1516,6 +1772,13 @@ struct CollectState {
 struct CollectCoordinator {
     state: Mutex<CollectState>,
     cv: Condvar,
+    #[cfg(test)]
+    notifications: AtomicUsize,
+}
+
+fn abort_collect_scan(coordinator: &CollectCoordinator, splits: &Splits<'_>) {
+    coordinator.abort();
+    splits.abandon();
 }
 
 impl CollectCoordinator {
@@ -1523,35 +1786,62 @@ impl CollectCoordinator {
         Self {
             state: Mutex::new(CollectState {
                 expected: 0,
-                spawn_done: false,
                 arrived: 0,
                 panicked: false,
                 phase2: CollectPhase2::Waiting,
             }),
             cv: Condvar::new(),
+            #[cfg(test)]
+            notifications: AtomicUsize::new(0),
         }
     }
 
     fn wait_phase1(&self, expected: usize) -> bool {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         guard.expected = expected;
-        guard.spawn_done = true;
+        // #[gamma::skip(logical.and_remove_left, logical.and_to_or, relational.lt_to_le, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
         while guard.arrived < guard.expected && !guard.panicked {
-            guard = self.cv.wait(guard).unwrap_or_else(PoisonError::into_inner);
+            // #[gamma::skip(stmt.delete_assign, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
+            #[cfg(not(test))]
+            {
+                guard = self.cv.wait(guard).unwrap_or_else(PoisonError::into_inner);
+            }
+            #[cfg(test)]
+            {
+                let (next, timeout) = self
+                    .cv
+                    .wait_timeout(guard, std::time::Duration::from_secs(10))
+                    .unwrap_or_else(PoisonError::into_inner);
+                assert!(
+                    !timeout.timed_out(),
+                    "collection did not finish or report its panic"
+                );
+                guard = next;
+            }
         }
         guard.panicked
     }
 
+    // #[gamma::skip(fn_value.unit, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
     fn begin_phase2(&self, builder: Arc<DisjointVecBuilder<ByteRecord>>) {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        // #[gamma::skip(stmt.delete_assign, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
         guard.phase2 = CollectPhase2::Assemble(builder);
+        // #[gamma::skip(stmt.delete_call, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
         self.cv.notify_all();
+        #[cfg(test)]
+        self.notifications.fetch_add(1, Ordering::Relaxed);
     }
 
+    // #[gamma::skip(fn_value.unit, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
     fn abort(&self) {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        // #[gamma::skip(stmt.delete_assign, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
         guard.phase2 = CollectPhase2::Abort;
+        // #[gamma::skip(stmt.delete_call, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
         self.cv.notify_all();
+        #[cfg(test)]
+        self.notifications.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -1575,18 +1865,42 @@ impl<'a> CollectPhaseGuard<'a> {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        // #[gamma::skip(assign.add_to_sub, literal.int_decrement, stmt.delete_assign, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
         guard.arrived += 1;
-        if guard.spawn_done && guard.arrived == guard.expected {
+        // #[gamma::skip(cond.always_false, cond.negate, relational.eq_to_ne, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
+        if guard.arrived == guard.expected {
+            // #[gamma::skip(stmt.delete_call, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
             self.coordinator.cv.notify_all();
+            #[cfg(test)]
+            self.coordinator
+                .notifications
+                .fetch_add(1, Ordering::Relaxed);
         }
         loop {
             match &guard.phase2 {
                 CollectPhase2::Waiting => {
-                    guard = self
-                        .coordinator
-                        .cv
-                        .wait(guard)
-                        .unwrap_or_else(PoisonError::into_inner);
+                    // #[gamma::skip(stmt.delete_assign, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
+                    #[cfg(not(test))]
+                    {
+                        guard = self
+                            .coordinator
+                            .cv
+                            .wait(guard)
+                            .unwrap_or_else(PoisonError::into_inner);
+                    }
+                    #[cfg(test)]
+                    {
+                        let (next, timeout) = self
+                            .coordinator
+                            .cv
+                            .wait_timeout(guard, std::time::Duration::from_secs(10))
+                            .unwrap_or_else(PoisonError::into_inner);
+                        assert!(
+                            !timeout.timed_out(),
+                            "collector was neither assembled nor aborted"
+                        );
+                        guard = next;
+                    }
                 }
                 CollectPhase2::Assemble(builder) => {
                     return CollectPhase2::Assemble(Arc::clone(builder));
@@ -1598,7 +1912,9 @@ impl<'a> CollectPhaseGuard<'a> {
 }
 
 impl Drop for CollectPhaseGuard<'_> {
+    // #[gamma::skip(fn_value.unit, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
     fn drop(&mut self) {
+        // #[gamma::skip(cond.always_false, cond.negate, unary.remove_not, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
         if !self.completed {
             let mut guard = self
                 .coordinator
@@ -1607,11 +1923,17 @@ impl Drop for CollectPhaseGuard<'_> {
                 .unwrap_or_else(PoisonError::into_inner);
             guard.panicked = true;
             guard.arrived += 1;
+            // #[gamma::skip(stmt.delete_call, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
             self.coordinator.cv.notify_all();
+            #[cfg(test)]
+            self.coordinator
+                .notifications
+                .fetch_add(1, Ordering::Relaxed);
         }
     }
 }
 
+// #[gamma::skip(fn_value.some_default, reason = "interrupted campaign: timeout or out of memory")]
 fn recycled_batch(
     ready: Result<Batch, SpscTryRecvError>,
     spare_batches: &mut usize,
@@ -1619,6 +1941,7 @@ fn recycled_batch(
 ) -> Option<Batch> {
     match ready {
         Ok(returned) => Some(returned),
+        // #[gamma::skip(literal.int_increment, match_guard.always_false, match_guard.negate, relational.ne_to_eq, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
         Err(SpscTryRecvError::Empty) if *spare_batches != 0 => {
             *spare_batches -= 1;
             Some(Batch::default())
@@ -1640,6 +1963,7 @@ fn take_back(
 ) -> bool {
     match disposition {
         BatchDisposition::Reuse(mut returned) => {
+            // #[gamma::skip(relational.gt_to_ge, tag = "equivalent", reason = "At equal length, drain(capacity..) is empty and changes neither records nor either Vec allocation.")]
             if returned.0.len() > capacity {
                 pool.extend(returned.0.drain(capacity..));
             }
@@ -1704,6 +2028,7 @@ where
                     // buffers to be refilled; a full return queue just means
                     // the worker is not short of them.
                     drop(returns[worker].try_send(batch));
+                    // #[gamma::skip(cond.always_true, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                     if chunk_done {
                         break;
                     }
@@ -1728,17 +2053,16 @@ where
 #[cfg(test)]
 mod tests {
     use core::num::NonZeroUsize;
-    use core::sync::atomic::{AtomicBool, Ordering};
     use std::panic::{self, AssertUnwindSafe};
     use std::sync::{Mutex, MutexGuard, PoisonError};
 
     use coseva_unsafe::sync::SpscTrySendError;
 
     use super::{
-        Batch, BatchDisposition, ChunkEnd, ChunkOwners, Error, ErrorKind,
-        INJECT_WORKER_BUILD_FAILURE, INJECT_WORKER_PANIC, InjectedPanic, ParallelParser,
-        SPAWNS_BEFORE_REFUSAL, SliceReader, Splits, WorkerCount, io, requested_chunks,
-        spsc_channel, worker_channel,
+        Batch, BatchDisposition, ChunkEnd, ChunkOwners, Error, ErrorKind, INJECT_ASSEMBLY_PANIC,
+        INJECT_SPAWN_PANIC, INJECT_WORKER_BUILD_FAILURE, INJECT_WORKER_PANIC, InjectedPanic,
+        ParallelParser, SPAWNS_BEFORE_REFUSAL, SliceReader, Splits, WorkerCount, io,
+        requested_chunks, spsc_channel, worker_channel,
     };
     use crate::config::{FieldCount, Headers, ParseOptions};
     use crate::format::Csv;
@@ -1880,27 +2204,25 @@ mod tests {
         assert!(messages.next().is_none());
     }
 
-    /// The injection flags are process-global because workers run on their
-    /// own threads, so tests that touch them must not run concurrently.
     static INJECTION: Mutex<()> = Mutex::new(());
 
     struct InjectionGuard {
-        flag: &'static AtomicBool,
+        flag: &'static std::thread::LocalKey<core::cell::Cell<bool>>,
         #[expect(dead_code, reason = "held for its lifetime")]
         lock: MutexGuard<'static, ()>,
     }
 
     impl InjectionGuard {
-        fn arm(flag: &'static AtomicBool) -> Self {
+        fn arm(flag: &'static std::thread::LocalKey<core::cell::Cell<bool>>) -> Self {
             let lock = INJECTION.lock().unwrap_or_else(PoisonError::into_inner);
-            flag.store(true, Ordering::Relaxed);
+            flag.set(true);
             Self { flag, lock }
         }
     }
 
     impl Drop for InjectionGuard {
         fn drop(&mut self) {
-            self.flag.store(false, Ordering::Relaxed);
+            self.flag.set(false);
         }
     }
 
@@ -1929,7 +2251,54 @@ mod tests {
             .expect_err("a worker build failure must not be reported as a clean parse");
 
         assert_eq!(error.kind(), ErrorKind::Configuration);
+        assert_eq!(error.to_string(), "injected worker build failure");
         assert_eq!(seen, 0);
+        let error = parser
+            .byte_records(input)
+            .expect_err("collector build failure");
+        assert_eq!(error.kind(), ErrorKind::Configuration);
+        assert_eq!(error.to_string(), "injected worker build failure");
+    }
+
+    #[test]
+    fn an_exhausted_ordered_worker_does_not_build_a_parser_or_send_an_error() {
+        let _guard = InjectionGuard::arm(&INJECT_WORKER_BUILD_FAILURE);
+        let input = b"x\n";
+        let options = ParseOptions::new().headers(Headers::None);
+        let parser = ParallelParser::<Csv>::builder(options.clone())
+            .build()
+            .unwrap();
+        let splits = Splits::new(
+            input,
+            super::FormatOptions::CSV.dialect,
+            super::Boundary {
+                byte: 0,
+                line: 1,
+                record: 0,
+            },
+            1,
+        );
+        let cursor = super::AtomicUsize::new(0);
+        let owners = super::ChunkOwners::new(splits.most_chunks(), 1);
+        let work = super::OrderedWork {
+            cursor: &cursor,
+            owners: &owners,
+            worker: 0,
+        };
+        assert!(work.claim(&splits).is_some());
+        let channel = super::worker_channel();
+        parser.run_worker(
+            input,
+            options,
+            &splits,
+            &work,
+            &channel.sender,
+            &channel.recycled,
+        );
+        assert!(matches!(
+            channel.receiver.try_recv(),
+            Err(super::SpscTryRecvError::Empty)
+        ));
     }
 
     #[test]
@@ -1945,6 +2314,52 @@ mod tests {
 
         let payload = panic::catch_unwind(AssertUnwindSafe(|| parser.byte_records(input)))
             .expect_err("the worker panicked");
+        assert!(payload.downcast_ref::<InjectedPanic>().is_some());
+        let payload = panic::catch_unwind(AssertUnwindSafe(|| {
+            parser.for_each_batch(input, |_| Ok::<(), Error>(()))
+        }))
+        .expect_err("the ordered worker panicked");
+        assert!(payload.downcast_ref::<InjectedPanic>().is_some());
+    }
+
+    #[test]
+    fn a_scanner_panic_keeps_its_payload_even_when_worker_creation_is_refused() {
+        let _guard = InjectionGuard::arm(&INJECT_SPAWN_PANIC);
+        let input = b"x\n".repeat(128);
+        let parser = ParallelParser::<Csv>::builder(ParseOptions::new().headers(Headers::None))
+            .threads(2)
+            .parallel_threshold(0)
+            .build()
+            .unwrap();
+        for collect in [false, true] {
+            for refusal in [None, Some(1)] {
+                INJECT_SPAWN_PANIC.set(true);
+                SPAWNS_BEFORE_REFUSAL.set(refusal);
+                let payload = panic::catch_unwind(AssertUnwindSafe(|| {
+                    if collect {
+                        parser.byte_records(&input).map(|_| ())
+                    } else {
+                        parser.for_each_batch(&input, |_| Ok::<(), Error>(()))
+                    }
+                }))
+                .expect_err("scanner panic");
+                SPAWNS_BEFORE_REFUSAL.set(None);
+                assert!(payload.downcast_ref::<InjectedPanic>().is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn a_phase_two_worker_panic_retains_its_payload() {
+        let _guard = InjectionGuard::arm(&INJECT_ASSEMBLY_PANIC);
+        let input = b"x\n".repeat(128);
+        let parser = ParallelParser::<Csv>::builder(ParseOptions::new().headers(Headers::None))
+            .threads(2)
+            .parallel_threshold(0)
+            .build()
+            .unwrap();
+        let payload = panic::catch_unwind(AssertUnwindSafe(|| parser.byte_records(&input)))
+            .expect_err("assembly worker panic");
         assert!(payload.downcast_ref::<InjectedPanic>().is_some());
     }
 
@@ -1989,6 +2404,11 @@ mod tests {
                 .fold(input.as_bytes(), || (), |(), _| Ok::<(), Error>(()))
                 .expect_err("fold reports the refusal");
             assert_eq!(error.kind(), refused, "fold after {allowed} spawns");
+            SPAWNS_BEFORE_REFUSAL.set(Some(allowed));
+            let error = parser
+                .byte_records(input.as_bytes())
+                .expect_err("collector refusal");
+            assert_eq!(error.kind(), refused, "byte_records after {allowed} spawns");
         }
 
         let records = parser

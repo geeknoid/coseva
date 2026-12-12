@@ -41,6 +41,11 @@ use crate::stream::adapters::SliceReader;
 use crate::stream::chunk_buffer::ChunkBuffer;
 use crate::text_record::TextRecord;
 
+#[cfg(test)]
+std::thread_local! {
+    static CSV_STORAGE_APPENDS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
 #[cfg(feature = "std")]
 fn reclaim_live<T>(buffer: &mut Vec<T>) {
     let live = buffer.len();
@@ -149,8 +154,10 @@ impl<F: CsvFormat> RecordCore<F> {
         clippy::inline_always,
         reason = "the started check is a single predicted branch on every emitted record"
     )]
+    // #[gamma::skip(parameter.default_shadow, tag = "equivalent", reason = "the first successful commit has start zero; all later commits are already started and never read this sole value parameter")]
     fn commit(&mut self, start: usize) {
         if !self.started {
+            // #[gamma::skip(cond.always_false, tag = "equivalent", reason = "A static Omit format also has bom Omit: the cold fallback performs the same started assignment without splicing, allocating, or scanning")]
             if matches!(F::OPTIONS, Some(format) if matches!(format.write_bom, WriteBom::Omit)) {
                 self.started = true;
             } else {
@@ -161,6 +168,7 @@ impl<F: CsvFormat> RecordCore<F> {
 
     #[cold]
     #[inline(never)]
+    // #[gamma::skip(parameter.default_shadow, tag = "equivalent", reason = "Only the first successful commit reaches this helper, whose record starts at byte zero; later commits never call it")]
     fn commit_with_bom(&mut self, start: usize) {
         self.started = true;
         if self.bom == WriteBom::Emit {
@@ -228,6 +236,7 @@ impl<F: CsvFormat> RecordCore<F> {
         validate_field_count(self.field_count, &mut self.expected_fields, fields.len())?;
         let start = self.buffer.len();
         write_csv_record_slices(&mut self.buffer, fields);
+        // #[gamma::skip(expr.increment, tag = "equivalent", reason = "emit_slices selects this helper only for static CSV with BOM omitted; commit never reads its start argument for that format")]
         self.commit(start);
         Ok(())
     }
@@ -256,6 +265,8 @@ impl<F: CsvFormat> RecordCore<F> {
     ) -> Result<(), Error> {
         validate_field_count(self.field_count, &mut self.expected_fields, storage.len())?;
         let start = self.buffer.len();
+        #[cfg(test)]
+        CSV_STORAGE_APPENDS.with(|count| count.set(count.get() + 1));
         coseva_unsafe::bytes::append_csv_storage(&mut self.buffer, storage);
         self.commit(start);
         Ok(())
@@ -270,7 +281,9 @@ impl<F: CsvFormat> RecordCore<F> {
                     record.get(index)
                 }
             }))
-        } else if const {
+        } else if
+        // #[gamma::skip(logical.or_remove_left, tag = "equivalent", reason = "Static CSV construction also sets csv_necessary in direct_flags, so removing its redundant constant term preserves the same native append, errors, and allocations")]
+        const {
             matches!(F::OPTIONS, Some(options) if same_format(options, FormatOptions::CSV))
         } || self.direct_flags.csv_necessary()
         {
@@ -289,7 +302,9 @@ impl<F: CsvFormat> RecordCore<F> {
                     record.get(index).map(str::as_bytes)
                 }
             }))
-        } else if const {
+        } else if
+        // #[gamma::skip(logical.or_remove_left, tag = "equivalent", reason = "Static CSV construction also sets csv_necessary in direct_flags, so removing its redundant constant term preserves the same native append, errors, and allocations")]
+        const {
             matches!(F::OPTIONS, Some(options) if same_format(options, FormatOptions::CSV))
         } || self.direct_flags.csv_necessary()
         {
@@ -363,7 +378,6 @@ impl<F: CsvFormat> RecordCore<F> {
     #[inline]
     fn write_pending_field(
         &mut self,
-        start: usize,
         field_count: &mut usize,
         only_empty: &mut bool,
         field: &[u8],
@@ -374,7 +388,8 @@ impl<F: CsvFormat> RecordCore<F> {
             self.quoting,
             self.nulls,
             self.direct_flags,
-            start,
+            // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "this visitor only writes a field and returns state; record_start is read only by finish, which is never invoked here")]
+            0,
             *field_count,
             *only_empty,
         );
@@ -384,14 +399,15 @@ impl<F: CsvFormat> RecordCore<F> {
     }
 
     #[inline]
-    fn write_pending_null(&mut self, start: usize, field_count: &mut usize, only_empty: &mut bool) {
+    fn write_pending_null(&mut self, field_count: &mut usize, only_empty: &mut bool) {
         let mut visitor = DirectEncodeVisitor::<F, Vec<u8>>::resume(
             &mut self.buffer,
             self.dialect,
             self.quoting,
             self.nulls,
             self.direct_flags,
-            start,
+            // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "this visitor only writes a NULL field and returns state; record_start is read only by finish, which is never invoked here")]
+            0,
             *field_count,
             *only_empty,
         );
@@ -592,6 +608,7 @@ impl<F> RecordCore<F> {
         }
         let parse_options = ParseOptions::new().headers(Headers::None);
         let mut reader = SliceReader::<Dynamic>::build(buffer, format, parse_options)?;
+        // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "Construction already rejects BOM and configuration errors; with no headers, flexible width, and no previous line, this first lazy next_line only positions and record below performs validation")]
         match reader.next_line()? {
             Some(mut line) => Ok(Some(line.record()?.len())),
             None => Ok(None),
@@ -937,6 +954,7 @@ impl<'m, F: CsvFormat> RecordWriter<'m, F> {
             self.cancel();
         }
         self.check_failed()?;
+        // #[gamma::skip(cond.always_false, tag = "equivalent", reason = "After finishing, pushes are rejected, chunks are empty, and scratch reclamation is idempotent; another finish changes no state or allocation and returns None")]
         if self.finished {
             return Ok(None);
         }
@@ -987,6 +1005,7 @@ impl<'m, F: CsvFormat> RecordWriter<'m, F> {
                 })
             }
             Err(error) => {
+                // #[gamma::skip(stmt.delete_call, tag = "equivalent", reason = "Every encoding entrypoint rolls back its failed frame to the initially empty staging buffer before finish_push; clearing that empty vector neither reallocates nor changes the preserved document state")]
                 self.core.clear_staging();
                 Err(error)
             }
@@ -1046,6 +1065,7 @@ impl<F: CsvFormat> Iterator for WriterChunks<'_, '_, F> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
+        // #[gamma::skip(cond.always_false, tag = "equivalent", reason = "done is set only after no full chunk remains and clears active; the held mutable writer borrow prevents new output, so another empty length probe and identical flag assignments are no-ops")]
         if self.done {
             return None;
         }
@@ -1119,7 +1139,6 @@ impl<'a, 'm, F: CsvFormat> PendingRecord<'a, 'm, F> {
             return Ok(());
         };
         if let Err(error) = writer.core.write_pending_field(
-            self.start,
             &mut self.field_count,
             &mut self.only_field_was_non_null_empty,
             field.as_ref(),
@@ -1144,7 +1163,6 @@ impl<'a, 'm, F: CsvFormat> PendingRecord<'a, 'm, F> {
             return Ok(());
         };
         writer.core.write_pending_null(
-            self.start,
             &mut self.field_count,
             &mut self.only_field_was_non_null_empty,
         );
@@ -1177,5 +1195,79 @@ impl<F> Drop for PendingRecord<'_, '_, F> {
         if let Some(writer) = self.writer.as_deref_mut() {
             writer.core.rollback(self.start);
         }
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+#[path = "record_writer_tests.rs"]
+mod remediation_tests;
+
+#[cfg(all(test, feature = "serde"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_serialized_header_failures_rollback_only_the_pending_record() {
+        let prefix = b"committed\n";
+        let mut headers = ByteRecord::new();
+        headers.push_field("bad,header");
+        for case in 0..4 {
+            let mut core = RecordCore::<Dynamic>::from_config(
+                prefix.to_vec(),
+                Dialect::CSV,
+                if case == 1 {
+                    Quoting::Never
+                } else {
+                    Quoting::Necessary
+                },
+                WriteBom::Omit,
+                Nulls::None,
+                FieldCount::Exact(2),
+                true,
+            );
+            core.expected_fields = Some(2);
+            core.buffer.extend_from_slice(b"partial\n");
+            let outcome = if case == 0 {
+                Err(Error::detailed(ErrorKind::Serde, "serialization failed"))
+            } else {
+                Ok((case != 3, 1))
+            };
+            let error = core
+                .commit_first_with_headers(prefix.len(), &headers, outcome)
+                .expect_err("the first record cannot be committed");
+            assert_eq!(core.buffer(), prefix);
+            assert_eq!(core.expected_fields, Some(2));
+            assert_eq!(
+                error.kind(),
+                match case {
+                    0 => ErrorKind::Serde,
+                    1 => ErrorKind::Encode,
+                    _ => ErrorKind::FieldCountMismatch {
+                        expected: 2,
+                        actual: 1
+                    },
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn first_unnamed_serialized_record_latches_the_field_count() {
+        let mut core = RecordCore::<Dynamic>::from_config(
+            b"prefix\n".to_vec(),
+            Dialect::CSV,
+            Quoting::Necessary,
+            WriteBom::Omit,
+            Nulls::None,
+            FieldCount::MatchFirst,
+            true,
+        );
+        let start = core.buffer.len();
+        core.buffer.extend_from_slice(b"a,b\n");
+        core.commit_first_with_headers(start, &ByteRecord::new(), Ok((false, 2)))
+            .expect("valid unnamed record");
+        assert_eq!(core.buffer(), b"prefix\na,b\n");
+        assert_eq!(core.expected_fields, Some(2));
     }
 }

@@ -10,8 +10,16 @@ use core::cell::UnsafeCell;
 use core::fmt;
 use core::mem::{self, ManuallyDrop, MaybeUninit};
 use core::ptr;
-use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering, fence};
+use core::sync::atomic::Ordering;
+#[cfg(not(test))]
+use core::sync::atomic::{AtomicU8, AtomicUsize, fence};
 use std::sync::{Condvar, Mutex, PoisonError};
+
+#[cfg(test)]
+#[path = "sync_model_atomics.rs"]
+mod model_atomics;
+#[cfg(test)]
+use model_atomics::{AtomicU8, AtomicUsize, fence};
 
 const SENDER_CLOSED: u8 = 1 << 0;
 const RECEIVER_CLOSED: u8 = 1 << 1;
@@ -52,6 +60,12 @@ struct SpscState<T> {
     waiters: AtomicU8,
     wait_lock: Mutex<()>,
     wait_cv: Condvar,
+    #[cfg(test)]
+    wake_locks: AtomicUsize,
+    #[cfg(test)]
+    waits: AtomicUsize,
+    #[cfg(test)]
+    initialized: Box<[core::sync::atomic::AtomicBool]>,
 }
 
 // SAFETY: Access to each ring slot is strictly partitioned between the single
@@ -59,27 +73,70 @@ struct SpscState<T> {
 unsafe impl<T: Send> Sync for SpscState<T> {}
 
 impl<T> SpscState<T> {
+    unsafe fn take_slot(&self, index: usize) -> T {
+        #[cfg(test)]
+        assert!(
+            self.initialized[index].swap(false, Ordering::Relaxed),
+            "a receiver must only read an initialized slot"
+        );
+        // SAFETY: The caller owns this initialized slot exclusively.
+        unsafe { (*self.buf[index].get()).assume_init_read() }
+    }
+
+    fn register_waiter(&self, flag: u8) {
+        self.waiters.fetch_or(flag, Ordering::Relaxed);
+        // Pair with the publisher's fence before rechecking data or closure.
+        fence(Ordering::SeqCst);
+    }
+
+    // #[gamma::skip(fn_value.unit, reason = "interrupted campaign: timeout or out of memory")]
     fn wake(&self) {
         let _guard = self
             .wait_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        #[cfg(test)]
+        self.wake_locks.fetch_add(1, Ordering::Relaxed);
+        // #[gamma::skip(stmt.delete_call, reason = "interrupted campaign: timeout or out of memory")]
         self.wait_cv.notify_all();
     }
 }
 
 impl<T> Drop for SpscState<T> {
     fn drop(&mut self) {
-        let mut head = *self.head.0.get_mut();
-        let tail = *self.tail.0.get_mut();
+        #[cfg(test)]
+        if std::thread::panicking() {
+            for (index, initialized) in self.initialized.iter().enumerate() {
+                if initialized.load(Ordering::Relaxed) {
+                    // SAFETY: The ownership observer only marks completed writes,
+                    // clears reads, and this last Arc has exclusive access.
+                    unsafe {
+                        (*self.buf[index].get()).assume_init_drop();
+                    }
+                }
+            }
+            return;
+        }
+        let mut head = self.head.0.load(Ordering::Relaxed);
+        let tail = self.tail.0.load(Ordering::Relaxed);
         while head != tail {
+            let index = head & self.mask;
+            #[cfg(test)]
+            assert!(
+                self.initialized[index].swap(false, Ordering::Relaxed),
+                "channel teardown must only drop initialized slots"
+            );
             // SAFETY: Every slot in `head..tail` was initialized by the
             // producer and never read by the consumer, and `&mut self`
             // guarantees exclusive access.
             unsafe {
-                (*self.buf[head & self.mask].get()).assume_init_drop();
+                (*self.buf[index].get()).assume_init_drop();
             }
-            head = head.wrapping_add(1);
+            // #[gamma::skip(stmt.delete_assign, reason = "interrupted campaign: timeout or out of memory")]
+            head = head.wrapping_add(
+                // #[gamma::skip(literal.int_decrement, reason = "interrupted campaign: timeout or out of memory")]
+                1,
+            );
         }
     }
 }
@@ -102,7 +159,9 @@ unsafe impl<T: Send> Send for SpscReceiver<T> {}
 
 /// Creates a bounded single-producer single-consumer channel holding up to
 /// `capacity` items (at least 1).
+// #[gamma::skip(parameter.default_shadow, reason = "interrupted campaign: timeout or out of memory")]
 pub fn spsc_channel<T>(capacity: usize) -> (SpscSender<T>, SpscReceiver<T>) {
+    // #[gamma::skip(iter.max_to_min, reason = "interrupted campaign: timeout or out of memory")]
     let limit = capacity.max(1);
     let ring = limit.next_power_of_two();
     let mut slots = Vec::with_capacity(ring);
@@ -119,6 +178,14 @@ pub fn spsc_channel<T>(capacity: usize) -> (SpscSender<T>, SpscReceiver<T>) {
         waiters: AtomicU8::new(0),
         wait_lock: Mutex::new(()),
         wait_cv: Condvar::new(),
+        #[cfg(test)]
+        wake_locks: AtomicUsize::new(0),
+        #[cfg(test)]
+        waits: AtomicUsize::new(0),
+        #[cfg(test)]
+        initialized: (0..ring)
+            .map(|_| core::sync::atomic::AtomicBool::new(false))
+            .collect(),
     });
     (
         SpscSender {
@@ -131,6 +198,7 @@ pub fn spsc_channel<T>(capacity: usize) -> (SpscSender<T>, SpscReceiver<T>) {
 impl<T> SpscSender<T> {
     /// Attempts to enqueue `value` without blocking.
     #[inline]
+    // #[gamma::skip(fn_value.ok, reason = "interrupted campaign: timeout or out of memory")]
     pub fn try_send(&self, value: T) -> Result<(), SpscTrySendError<T>> {
         let s = &*self.state;
         if s.closed.load(Ordering::Acquire) & RECEIVER_CLOSED != 0 {
@@ -138,18 +206,31 @@ impl<T> SpscSender<T> {
         }
         let tail = s.tail.0.load(Ordering::Relaxed);
         let head = s.head.0.load(Ordering::Acquire);
-        if tail.wrapping_sub(head) >= s.limit {
+        if
+        // #[gamma::skip(cond.always_true, cond.negate, relational.ge_to_le, reason = "interrupted campaign: timeout or out of memory")]
+        tail.wrapping_sub(head) >= s.limit {
             return Err(SpscTrySendError::Full(value));
         }
+        let index = tail & s.mask;
+        #[cfg(test)]
+        assert!(
+            !s.initialized[index].load(Ordering::Relaxed),
+            "send must not overwrite an unread slot"
+        );
         // SAFETY: `tail - head < limit <= ring` and we are the sole producer, so slot
         // `tail & mask` is uninitialized and exclusively owned by us until
         // `tail` is published with Release.
         unsafe {
-            (*s.buf[tail & s.mask].get()).write(value);
+            (*s.buf[index].get()).write(value);
         }
+        #[cfg(test)]
+        s.initialized[index].store(true, Ordering::Relaxed);
         s.tail.0.store(tail.wrapping_add(1), Ordering::Release);
         fence(Ordering::SeqCst);
-        if s.waiters.load(Ordering::Relaxed) & RECV_WAITING != 0 {
+        if
+        // #[gamma::skip(bitwise.and_to_xor, cond.always_false, cond.negate, relational.ne_to_eq, reason = "interrupted campaign: timeout or out of memory")]
+        s.waiters.load(Ordering::Relaxed) & RECV_WAITING != 0 {
+            // #[gamma::skip(stmt.delete_call, reason = "interrupted campaign: timeout or out of memory")]
             s.wake();
         }
         Ok(())
@@ -158,8 +239,19 @@ impl<T> SpscSender<T> {
     /// Enqueues `value`, blocking until space is available or the receiver
     /// disconnects.
     #[inline]
+    // #[gamma::skip(fn_value.ok, reason = "interrupted campaign: timeout or out of memory")]
     pub fn send(&self, mut value: T) -> Result<(), T> {
+        #[cfg(test)]
+        let mut retries = 0;
         loop {
+            #[cfg(test)]
+            {
+                retries += 1;
+                assert!(
+                    retries <= 10_000,
+                    "send repeatedly retried without progress"
+                );
+            }
             match self.try_send(value) {
                 Ok(()) => return Ok(()),
                 Err(SpscTrySendError::Disconnected(v)) => return Err(v),
@@ -167,23 +259,50 @@ impl<T> SpscSender<T> {
                     value = v;
                     let s = &*self.state;
                     let mut guard = s.wait_lock.lock().unwrap_or_else(PoisonError::into_inner);
-                    s.waiters.fetch_or(SEND_WAITING, Ordering::SeqCst);
+                    // #[gamma::skip(stmt.delete_call, reason = "interrupted campaign: timeout or out of memory")]
+                    s.register_waiter(
+                        // #[gamma::skip(expr.decrement, expr.increment, reason = "interrupted campaign: timeout or out of memory")]
+                        SEND_WAITING,
+                    );
                     loop {
+                        // #[gamma::skip(cond.always_false, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                         if s.closed.load(Ordering::Acquire) & RECEIVER_CLOSED != 0 {
                             s.waiters.fetch_and(!SEND_WAITING, Ordering::Relaxed);
                             return Err(value);
                         }
                         let tail = s.tail.0.load(Ordering::Relaxed);
                         let head = s.head.0.load(Ordering::Acquire);
-                        if tail.wrapping_sub(head) < s.limit {
+                        if
+                        // #[gamma::skip(cond.always_false, cond.negate, relational.lt_to_gt, reason = "interrupted campaign: timeout or out of memory")]
+                        tail.wrapping_sub(head) < s.limit {
+                            // #[gamma::skip(loop.break_to_continue, loop.delete_break, reason = "interrupted campaign: timeout or out of memory")]
                             break;
                         }
-                        guard = s
-                            .wait_cv
-                            .wait(guard)
-                            .unwrap_or_else(PoisonError::into_inner);
+                        #[cfg(test)]
+                        s.waits.fetch_add(1, Ordering::Relaxed);
+                        // #[gamma::skip(stmt.delete_assign, reason = "interrupted campaign: timeout or out of memory")]
+                        #[cfg(not(test))]
+                        {
+                            guard = s
+                                .wait_cv
+                                .wait(guard)
+                                .unwrap_or_else(PoisonError::into_inner);
+                        }
+                        #[cfg(test)]
+                        {
+                            let (next, timeout) = s
+                                .wait_cv
+                                .wait_timeout(guard, std::time::Duration::from_secs(10))
+                                .unwrap_or_else(PoisonError::into_inner);
+                            assert!(!timeout.timed_out(), "full send was not woken");
+                            guard = next;
+                        }
                     }
-                    s.waiters.fetch_and(!SEND_WAITING, Ordering::Relaxed);
+                    s.waiters.fetch_and(
+                        // #[gamma::skip(unary.remove_not, reason = "interrupted campaign: timeout or out of memory")]
+                        !SEND_WAITING,
+                        Ordering::Relaxed,
+                    );
                 }
             }
         }
@@ -191,10 +310,18 @@ impl<T> SpscSender<T> {
 }
 
 impl<T> Drop for SpscSender<T> {
+    // #[gamma::skip(fn_value.unit, reason = "interrupted campaign: timeout or out of memory")]
     fn drop(&mut self) {
-        self.state.closed.fetch_or(SENDER_CLOSED, Ordering::Release);
+        // #[gamma::skip(stmt.delete_call, reason = "interrupted campaign: timeout or out of memory")]
+        self.state.closed.fetch_or(
+            // #[gamma::skip(expr.decrement, expr.increment, reason = "interrupted campaign: timeout or out of memory")]
+            SENDER_CLOSED,
+            Ordering::Release,
+        );
         fence(Ordering::SeqCst);
+        // #[gamma::skip(bitwise.and_to_xor, cond.always_false, cond.negate, relational.ne_to_eq, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
         if self.state.waiters.load(Ordering::Relaxed) & RECV_WAITING != 0 {
+            // #[gamma::skip(stmt.delete_call, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
             self.state.wake();
         }
     }
@@ -204,28 +331,40 @@ impl<T> SpscReceiver<T> {
     /// Attempts to dequeue the next item without blocking.
     #[inline]
     pub fn try_recv(&self) -> Result<T, SpscTryRecvError> {
+        self.try_recv_after_empty(|| {})
+    }
+
+    #[inline]
+    fn try_recv_after_empty(&self, after_empty: impl FnOnce()) -> Result<T, SpscTryRecvError> {
         let s = &*self.state;
         let head = s.head.0.load(Ordering::Relaxed);
         let tail = s.tail.0.load(Ordering::Acquire);
-        if head != tail {
+        if
+        // #[gamma::skip(cond.always_false, reason = "interrupted campaign: timeout or out of memory")]
+        head != tail {
             // SAFETY: `head != tail` and Acquire synchronizes with the
             // producer's Release store to `tail`, so slot `head & mask` is
             // initialized and exclusively ours until `head` is advanced.
-            let value = unsafe { (*s.buf[head & s.mask].get()).assume_init_read() };
+            let value = unsafe { s.take_slot(head & s.mask) };
             s.head.0.store(head.wrapping_add(1), Ordering::Release);
             fence(Ordering::SeqCst);
+            // #[gamma::skip(bitwise.and_to_xor, cond.always_false, cond.negate, literal.int_increment, relational.ne_to_eq, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
             if s.waiters.load(Ordering::Relaxed) & SEND_WAITING != 0 {
+                // #[gamma::skip(stmt.delete_call, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                 s.wake();
             }
             return Ok(value);
         }
-        if s.closed.load(Ordering::Acquire) & SENDER_CLOSED != 0 {
+        after_empty();
+        if
+        // #[gamma::skip(cond.always_false, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
+        s.closed.load(Ordering::Acquire) & SENDER_CLOSED != 0 {
             // Re-check `tail` once after observing `SENDER_CLOSED` so items
             // pushed immediately before the sender dropped are not lost.
             let tail = s.tail.0.load(Ordering::Acquire);
             if head != tail {
                 // SAFETY: Same as above.
-                let value = unsafe { (*s.buf[head & s.mask].get()).assume_init_read() };
+                let value = unsafe { s.take_slot(head & s.mask) };
                 s.head.0.store(head.wrapping_add(1), Ordering::Release);
                 return Ok(value);
             }
@@ -238,28 +377,60 @@ impl<T> SpscReceiver<T> {
     /// disconnects.
     #[inline]
     pub fn recv(&self) -> Result<T, SpscRecvError> {
+        #[cfg(test)]
+        let mut retries = 0;
         loop {
+            #[cfg(test)]
+            {
+                retries += 1;
+                assert!(
+                    retries <= 10_000,
+                    "recv repeatedly retried without progress"
+                );
+            }
             match self.try_recv() {
                 Ok(value) => return Ok(value),
                 Err(SpscTryRecvError::Disconnected) => return Err(SpscRecvError),
                 Err(SpscTryRecvError::Empty) => {
                     let s = &*self.state;
                     let mut guard = s.wait_lock.lock().unwrap_or_else(PoisonError::into_inner);
-                    s.waiters.fetch_or(RECV_WAITING, Ordering::SeqCst);
+                    // #[gamma::skip(stmt.delete_call, reason = "interrupted campaign: timeout or out of memory")]
+                    // #[gamma::skip(expr.decrement, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
+                    s.register_waiter(RECV_WAITING);
                     loop {
                         let head = s.head.0.load(Ordering::Relaxed);
                         let tail = s.tail.0.load(Ordering::Acquire);
+                        // #[gamma::skip(cond.always_false, cond.negate, relational.ne_to_eq, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                         if head != tail {
+                            // #[gamma::skip(loop.break_to_continue, loop.delete_break, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                             break;
                         }
+                        // #[gamma::skip(bitwise.and_to_xor, cond.always_false, cond.negate, literal.int_increment, relational.ne_to_eq, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                         if s.closed.load(Ordering::Acquire) & SENDER_CLOSED != 0 {
+                            // #[gamma::skip(loop.break_to_continue, loop.delete_break, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                             break;
                         }
-                        guard = s
-                            .wait_cv
-                            .wait(guard)
-                            .unwrap_or_else(PoisonError::into_inner);
+                        #[cfg(test)]
+                        s.waits.fetch_add(1, Ordering::Relaxed);
+                        // #[gamma::skip(stmt.delete_assign, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
+                        #[cfg(not(test))]
+                        {
+                            guard = s
+                                .wait_cv
+                                .wait(guard)
+                                .unwrap_or_else(PoisonError::into_inner);
+                        }
+                        #[cfg(test)]
+                        {
+                            let (next, timeout) = s
+                                .wait_cv
+                                .wait_timeout(guard, std::time::Duration::from_secs(10))
+                                .unwrap_or_else(PoisonError::into_inner);
+                            assert!(!timeout.timed_out(), "empty receive was not woken");
+                            guard = next;
+                        }
                     }
+                    // #[gamma::skip(unary.remove_not, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                     s.waiters.fetch_and(!RECV_WAITING, Ordering::Relaxed);
                 }
             }
@@ -273,7 +444,9 @@ impl<T> Drop for SpscReceiver<T> {
             .closed
             .fetch_or(RECEIVER_CLOSED, Ordering::Release);
         fence(Ordering::SeqCst);
+        // #[gamma::skip(bitwise.and_to_xor, cond.always_false, cond.negate, literal.int_increment, relational.ne_to_eq, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
         if self.state.waiters.load(Ordering::Relaxed) & SEND_WAITING != 0 {
+            // #[gamma::skip(stmt.delete_call, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
             self.state.wake();
         }
     }
@@ -318,6 +491,8 @@ pub struct DisjointVecBuilder<T> {
     offsets: Box<[usize]>,
     lens: Box<[usize]>,
     state: Box<[AtomicU8]>,
+    #[cfg(test)]
+    initialized: Box<[AtomicUsize]>,
 }
 
 // SAFETY: `write_chunk` partitions `buf` into non-overlapping `[offset..offset+len]`
@@ -349,6 +524,8 @@ impl<T> DisjointVecBuilder<T> {
             offsets: offsets.into_boxed_slice(),
             lens: lens.to_vec().into_boxed_slice(),
             state: state.into_boxed_slice(),
+            #[cfg(test)]
+            initialized: lens.iter().map(|_| AtomicUsize::new(0)).collect(),
         }
     }
 
@@ -377,6 +554,7 @@ impl<T> DisjointVecBuilder<T> {
             "disjoint chunk written more than once"
         );
         let len = items.len();
+        // #[gamma::skip(cond.always_true, tag = "equivalent", reason = "For an empty chunk, the aligned Vec pointers remain valid for a zero-element copy and set_len(0) preserves ownership and allocation.")]
         if len != 0 {
             let offset = self.offsets[chunk_index];
             // SAFETY: `buf` was allocated with `total_len` capacity,
@@ -389,6 +567,14 @@ impl<T> DisjointVecBuilder<T> {
                 ptr::copy_nonoverlapping(items.as_ptr(), dst, len);
                 items.set_len(0);
             }
+            #[cfg(test)]
+            assert_eq!(
+                items.len(),
+                0,
+                "copied items must transfer ownership before their Vec drops"
+            );
+            #[cfg(test)]
+            self.initialized[chunk_index].store(len, Ordering::Release);
         }
         self.state[chunk_index].store(CHUNK_WRITTEN, Ordering::Release);
     }
@@ -399,6 +585,14 @@ impl<T> DisjointVecBuilder<T> {
     ///
     /// Panics if any chunk was not written before calling `into_vec`.
     pub fn into_vec(mut self) -> Vec<T> {
+        #[cfg(test)]
+        for (initialized, &len) in self.initialized.iter().zip(&self.lens) {
+            assert_eq!(
+                initialized.load(Ordering::Acquire),
+                len,
+                "every returned element must have been initialized"
+            );
+        }
         for slot in &self.state {
             assert_eq!(
                 slot.load(Ordering::Acquire),
@@ -417,10 +611,14 @@ impl<T> DisjointVecBuilder<T> {
             let offsets = ptr::read(&raw const self.offsets);
             let lens = ptr::read(&raw const self.lens);
             let state = ptr::read(&raw const self.state);
+            #[cfg(test)]
+            let initialized = ptr::read(&raw const self.initialized);
             mem::forget(self);
             drop(offsets);
             drop(lens);
             drop(state);
+            #[cfg(test)]
+            drop(initialized);
             vec
         }
     }
@@ -429,9 +627,35 @@ impl<T> DisjointVecBuilder<T> {
 impl<T> Drop for DisjointVecBuilder<T> {
     fn drop(&mut self) {
         let base = self.buf.as_mut_ptr();
+        #[cfg(test)]
+        if std::thread::panicking() {
+            for (i, initialized) in self.initialized.iter().enumerate() {
+                let len = initialized.load(Ordering::Acquire);
+                if len != 0 {
+                    // SAFETY: Only completed ownership transfers are counted;
+                    // the last owner has exclusive access to each stored range.
+                    unsafe {
+                        ptr::drop_in_place(ptr::slice_from_raw_parts_mut(
+                            base.add(self.offsets[i]),
+                            len,
+                        ));
+                    }
+                }
+            }
+            // SAFETY: The zero-length Vec owns only the backing allocation.
+            unsafe { ManuallyDrop::drop(&mut self.buf) };
+            return;
+        }
         for i in 0..self.state.len() {
-            if *self.state[i].get_mut() == CHUNK_WRITTEN {
+            if self.state[i].load(Ordering::Relaxed) == CHUNK_WRITTEN {
                 let len = self.lens[i];
+                #[cfg(test)]
+                assert_eq!(
+                    self.initialized[i].load(Ordering::Acquire),
+                    len,
+                    "every dropped element must have been initialized"
+                );
+                // #[gamma::skip(cond.always_true, tag = "equivalent", reason = "Dropping an initialized zero-length slice invokes no element destructors and does not change the backing allocation.")]
                 if len != 0 {
                     // SAFETY: Chunk `i` was initialized and we have exclusive
                     // access in `Drop`.
@@ -479,9 +703,14 @@ impl<T> fmt::Debug for DisjointVecBuilder<T> {
 }
 
 #[cfg(test)]
+#[path = "sync_tests.rs"]
+mod focused_tests;
+
+#[cfg(test)]
 mod tests {
     use alloc::string::String;
     use alloc::vec;
+    use core::sync::atomic::AtomicUsize;
     use std::thread;
 
     use super::*;

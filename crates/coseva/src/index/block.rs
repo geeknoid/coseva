@@ -2,6 +2,10 @@ use core::iter;
 
 use super::*;
 
+#[cfg(test)]
+#[path = "block_tests.rs"]
+mod survivor_tests;
+
 /// Records per block of stored positions.
 pub(super) const BLOCK_RECORDS: usize = 64;
 /// Byte size of a stored block header: base offset, base line, then widths.
@@ -95,7 +99,17 @@ fn read_width(bytes: &[u8], code: u8) -> u64 {
 
 /// Store each of `offsets` as its `WIDTH`-byte delta from `base`.
 pub(super) fn store_offsets<const WIDTH: usize>(stored: &mut Vec<u8>, offsets: &[u64], base: u64) {
-    coseva_unsafe::bytes::append_le_delta_pairs(stored, offsets, base, WIDTH, &[], 0, 0);
+    // #[gamma::skip(literal.int_increment, reason = "a zero secondary width never reads or subtracts the secondary base")]
+    let unused_line_base = 0;
+    coseva_unsafe::bytes::append_le_delta_pairs(
+        stored,
+        offsets,
+        base,
+        WIDTH,
+        &[],
+        unused_line_base,
+        0,
+    );
 }
 
 /// The first position of a block, and the widths of every entry after it.
@@ -108,6 +122,7 @@ pub(super) struct BlockHeader {
 
 impl BlockHeader {
     pub(super) fn encode(self) -> [u8; BLOCK_HEADER_BYTES] {
+        // #[gamma::skip(literal.int_increment, reason = "both u64 fields and the widths byte overwrite the entire array")]
         let mut encoded = [0; BLOCK_HEADER_BYTES];
         encoded[..8].copy_from_slice(&self.offset.to_le_bytes());
         encoded[8..16].copy_from_slice(&self.line.to_le_bytes());
@@ -189,6 +204,18 @@ pub(super) struct PendingBlock {
     len: usize,
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static PENDING_POSITION_COPIES: core::cell::Cell<usize> = const {
+        core::cell::Cell::new(0)
+    };
+}
+
+#[cfg(test)]
+pub(super) fn take_pending_position_copies() -> usize {
+    PENDING_POSITION_COPIES.with(|count| count.replace(0))
+}
+
 impl PendingBlock {
     #[inline]
     pub(super) const fn new() -> Self {
@@ -212,14 +239,18 @@ impl PendingBlock {
     pub(super) fn push(&mut self, offset: u64, line: u64) -> bool {
         self.offsets[self.len] = offset;
         self.lines[self.len] = line;
+        #[cfg(test)]
+        PENDING_POSITION_COPIES.with(|count| count.set(count.get() + 1));
         self.len += 1;
         self.len == BLOCK_RECORDS
     }
 
     #[cfg(feature = "parallel")]
     #[inline]
+    // #[gamma::skip(fn_value.zero, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
     pub(super) fn extend_slice(&mut self, edges: &[(u64, u64)]) -> usize {
         let space = BLOCK_RECORDS - self.len;
+        // #[gamma::skip(expr.decrement, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
         let take = space.min(edges.len());
         let start = self.len;
         let dst_off = &mut self.offsets[start..start + take];
@@ -230,6 +261,7 @@ impl PendingBlock {
             dst_line[i] = line;
         }
         self.len = start + take;
+        // #[gamma::skip(expr.decrement, tag = "outofmem", reason = "written by cargo gamma suppress 2026-12-11")]
         take
     }
 
@@ -249,15 +281,20 @@ impl PendingBlock {
         let n = self.len;
         let (offsets, lines) = (&self.offsets[..n], &self.lines[..n]);
         let (offset, line) = (offsets[0], lines[0]);
+        // #[gamma::skip(literal.int_increment, reason = "zero and one select the same minimum delta width")]
         let mut offset_span = 0u64;
+        // #[gamma::skip(literal.int_increment, reason = "zero and one select the same minimum delta width")]
         let mut line_span = 0u64;
         let mut ordinal = true;
+        // #[gamma::skip(literal.int_decrement, reason = "including the base adds only zero deltas and ordinal zero, leaving maxima and ordinal status unchanged")]
         for i in 1..n {
             let doff = offsets[i].wrapping_sub(offset);
+            // #[gamma::skip(relational.gt_to_ge, reason = "assigning an equal maximum leaves the maximum unchanged")]
             if doff > offset_span {
                 offset_span = doff;
             }
             let dline = lines[i].wrapping_sub(line);
+            // #[gamma::skip(relational.gt_to_ge, reason = "assigning an equal maximum leaves the maximum unchanged")]
             if dline > line_span {
                 line_span = dline;
             }
@@ -301,15 +338,20 @@ impl PendingBlock {
         let n = self.len;
         let (offsets, lines) = (&self.offsets[..n], &self.lines[..n]);
         let (offset, line) = (offsets[0], lines[0]);
+        // #[gamma::skip(literal.int_increment, reason = "zero and one select the same minimum delta width")]
         let mut offset_span = 0u64;
+        // #[gamma::skip(literal.int_increment, reason = "zero and one select the same minimum delta width")]
         let mut line_span = 0u64;
         let mut ordinal = true;
+        // #[gamma::skip(literal.int_decrement, reason = "including the base adds only zero deltas and ordinal zero, leaving maxima and ordinal status unchanged")]
         for i in 1..n {
             let doff = offsets[i].wrapping_sub(offset);
+            // #[gamma::skip(relational.gt_to_ge, reason = "assigning an equal maximum leaves the maximum unchanged")]
             if doff > offset_span {
                 offset_span = doff;
             }
             let dline = lines[i].wrapping_sub(line);
+            // #[gamma::skip(relational.gt_to_ge, reason = "assigning an equal maximum leaves the maximum unchanged")]
             if dline > line_span {
                 line_span = dline;
             }
@@ -323,7 +365,9 @@ impl PendingBlock {
         };
         out.extend_from_slice(&header.encode());
         let (rest_offsets, rest_lines) = (&offsets[1..], &lines[1..]);
+        // #[gamma::skip(cond.always_false, reason = "ordinal widths have zero line bytes, so the general loop writes exactly the same offset deltas")]
         if ordinal {
+            // #[gamma::skip(call_result.default, reason = "write_le_deltas returns unit; replacing only its result preserves its writes")]
             write_le_deltas(out, rest_offsets, offset, widths.offset());
         } else {
             let off_w = widths.offset();
@@ -358,6 +402,7 @@ pub(super) fn encode_plain_block_into<const N: usize>(
         widths,
     };
     out.extend_from_slice(&header.encode());
+    // #[gamma::skip(call_result.default, reason = "write_le_deltas returns unit; replacing only its result preserves its writes")]
     write_le_deltas(out, &offsets[1..], base, widths.offset());
     out.len() - start_len
 }

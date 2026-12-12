@@ -255,6 +255,7 @@ impl<'parser, F: CsvFormat> Line<'parser, F> {
         self.core
             .read_byte_record_into::<F>(self.input, output)
             .map_err(|error| self.fail(error))?;
+        // #[gamma::skip(cond.always_true, reason = "rebasing a byte range by zero is the identity operation")]
         if self.consumed != 0 {
             rebase_record(output, self.consumed);
         }
@@ -292,6 +293,7 @@ impl<'parser, F: CsvFormat> Line<'parser, F> {
         self.core
             .read_text_record_into::<F>(self.input, output)
             .map_err(|error| self.fail(error))?;
+        // #[gamma::skip(cond.always_true, reason = "rebasing a byte range by zero is the identity operation")]
         if self.consumed != 0 {
             let range = output.byte_range();
             let consumed = self.consumed;
@@ -598,6 +600,68 @@ mod tests {
     use crate::config::{FormatOptions, ReadBom};
     use crate::config::{Headers, ParseOptions};
     use crate::error::{ErrorKind, Location};
+
+    #[test]
+    fn owned_outputs_rebase_even_a_one_byte_consumed_prefix() {
+        for consumed in [0, 1, 17] {
+            let mut reader = SliceReader::<crate::format::Csv>::new(
+                b"a,b\n",
+                ParseOptions::new().headers(Headers::None),
+            )
+            .expect("reader");
+            let mut line = reader.next_line().expect("advance").expect("row");
+            line.consumed = consumed;
+            let mut bytes = ByteRecord::new();
+            line.read_byte_record_into(&mut bytes).expect("byte record");
+            assert_eq!(bytes.byte_range(), consumed..consumed + 4);
+            let mut text = TextRecord::new();
+            line.read_text_record_into(&mut text).expect("text record");
+            assert_eq!(text.byte_range(), consumed..consumed + 4);
+        }
+    }
+
+    #[test]
+    fn decode_into_failure_rebases_the_exact_offset_and_latches_it() {
+        struct Failing;
+        impl<'record> crate::encoding::CsvDecode<'record> for Failing {
+            fn csv_decode<R>(_record: &R) -> Result<Self, Error>
+            where
+                R: crate::encoding::DecodeRecord<'record> + ?Sized,
+            {
+                Err(Error::new(
+                    ErrorKind::Decode,
+                    Location {
+                        byte: 2,
+                        line: 1,
+                        record: 0,
+                        field: 0,
+                    },
+                ))
+            }
+
+            fn field_names() -> &'static [&'static str] {
+                &["a"]
+            }
+        }
+
+        for consumed in [0, 1, 17] {
+            let mut reader = SliceReader::<crate::format::Csv>::new(
+                b"abc\n",
+                ParseOptions::new().headers(Headers::None),
+            )
+            .expect("reader");
+            let mut line = reader.next_line().expect("advance").expect("row");
+            line.consumed = consumed;
+            let error = line
+                .decode_into(&mut Failing)
+                .expect_err("native decode error");
+            assert_eq!(error.location().byte, consumed);
+            assert_eq!(
+                reader.failure().map(Error::location),
+                Some(error.location())
+            );
+        }
+    }
 
     #[cfg(feature = "std")]
     #[test]

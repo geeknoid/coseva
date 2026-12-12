@@ -10,6 +10,11 @@ use core::slice;
 
 use crate::storage::RecordStorage;
 
+#[cfg(test)]
+std::thread_local! {
+    static NULL_SCAN_FIELDS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Source {
     Input,
@@ -57,8 +62,7 @@ impl Span {
     }
 
     pub fn new(source: Source, range: Range<usize>, quoted: bool) -> Option<Self> {
-        if range.start > range.end || range.start > Self::MAX_OFFSET || range.end > Self::MAX_OFFSET
-        {
+        if range.start > range.end || range.end > Self::MAX_OFFSET {
             return None;
         }
         Some(Self::from_valid_range(source, range, quoted))
@@ -176,11 +180,15 @@ impl Span {
         while start < end && bytes[start].is_ascii_whitespace() {
             // gamma::skip(stmt.delete_assign, reason = "mutation causes non-termination or unbounded resource use")
             // gamma::skip(literal.int_decrement, reason = "mutation causes non-termination or unbounded resource use")
+            // #[gamma::skip(stmt.delete_assign, reason = "interrupted campaign: timeout or out of memory")]
+            // #[gamma::skip(literal.int_decrement, reason = "interrupted campaign: timeout or out of memory")]
             start += 1;
         }
         while end > start && bytes[end - 1].is_ascii_whitespace() {
             // gamma::skip(stmt.delete_assign, reason = "mutation causes non-termination or unbounded resource use")
             // gamma::skip(literal.int_decrement, reason = "mutation causes non-termination or unbounded resource use")
+            // #[gamma::skip(stmt.delete_assign, reason = "interrupted campaign: timeout or out of memory")]
+            // #[gamma::skip(literal.int_decrement, reason = "interrupted campaign: timeout or out of memory")]
             end -= 1;
         }
         let source = self.start & Self::FLAG;
@@ -198,6 +206,7 @@ pub struct SpanSet {
 }
 
 impl SpanSet {
+    // #[gamma::skip(fn_value.default, reason = "interrupted campaign: recursive Default implementation")]
     pub fn new() -> Self {
         Self {
             spans: Vec::new(),
@@ -484,9 +493,11 @@ impl SpanStorage {
     #[cold]
     #[inline(never)]
     fn materialize_plain_spans(&mut self) {
-        if self.plain_ends.is_empty() {
-            return;
-        }
+        #[cfg(test)]
+        assert!(
+            !self.plain_ends.is_empty(),
+            "materialization requires a packed endpoint table"
+        );
         let count = self.plain_ends.len() - 1;
         let plain_nulls = self.plain_nulls;
         self.spans.reserve(count);
@@ -586,12 +597,13 @@ impl SpanStorage {
         let total = prefix.len() + 1 + suffix.len();
         self.scratch.reserve(total);
         let start = self.scratch.len();
-        // SAFETY: `reserve(total)` ensures `start + total <= self.scratch.capacity()`.
+        let spare = &mut self.scratch.spare_capacity_mut()[..total];
+        let (prefix_dst, rest) = spare.split_at_mut(prefix.len());
+        prefix_dst.write_copy_of_slice(prefix);
+        rest[0].write(byte);
+        rest[1..].write_copy_of_slice(suffix);
+        // SAFETY: the initialized prefix, byte, and suffix cover exactly `total` spare bytes.
         unsafe {
-            let dst = self.scratch.as_mut_ptr().add(start);
-            ptr::copy_nonoverlapping(prefix.as_ptr(), dst, prefix.len());
-            *dst.add(prefix.len()) = byte;
-            ptr::copy_nonoverlapping(suffix.as_ptr(), dst.add(prefix.len() + 1), suffix.len());
             self.scratch.set_len(start + total);
         }
     }
@@ -695,7 +707,23 @@ impl SpanStorage {
             let mut high_null = false;
             let ptr = self.plain_ends.as_ptr();
             let mut index = 0;
+            #[cfg(test)]
+            let mut scanned = 0;
             while index < count {
+                #[cfg(test)]
+                {
+                    scanned += 1;
+                    NULL_SCAN_FIELDS.update(|fields| fields + 1);
+                    assert!(
+                        scanned <= count,
+                        "empty NULL scan must make endpoint progress"
+                    );
+                }
+                #[cfg(test)]
+                assert!(
+                    index + 1 < self.plain_ends.len(),
+                    "plain NULL scan exceeds its readable endpoint table"
+                );
                 // SAFETY: `index + 1 < self.plain_ends.len()`.
                 let (start, end) =
                     unsafe { ((*ptr.add(index)).wrapping_add(1), *ptr.add(index + 1)) };
@@ -707,6 +735,7 @@ impl SpanStorage {
                         break;
                     }
                 }
+                // #[gamma::skip(literal.int_decrement, stmt.delete_assign, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                 index += 1;
             }
             if !high_null {
@@ -715,9 +744,9 @@ impl SpanStorage {
             }
             self.plain_nulls = nulls;
             self.materialize_plain_spans();
+            // #[gamma::skip(literal.int_decrement, literal.int_to_one, literal.int_to_zero, tag = "equivalent", reason = "materialization produces only unquoted Input spans; revisiting any low empty field only reapplies the identical NULL encoding already preserved from the bitmap")]
             for span in &mut self.spans[64..] {
-                if !span.is_quoted() && span.source() == Source::Input && span.start() == span.end()
-                {
+                if span.start() == span.end() {
                     *span = Span::from_valid_null(Source::Input, span.start_offset());
                 }
             }
@@ -743,7 +772,23 @@ impl SpanStorage {
             let ptr = self.plain_ends.as_ptr();
             let mut found = false;
             let mut index = 0;
+            #[cfg(test)]
+            let mut scanned = 0;
             while index < count {
+                #[cfg(test)]
+                {
+                    scanned += 1;
+                    NULL_SCAN_FIELDS.update(|fields| fields + 1);
+                    assert!(
+                        scanned <= count,
+                        "MySQL NULL scan must make endpoint progress"
+                    );
+                }
+                #[cfg(test)]
+                assert!(
+                    index + 1 < self.plain_ends.len(),
+                    "MySQL NULL scan exceeds its readable endpoint table"
+                );
                 // SAFETY: `index + 1 < self.plain_ends.len()` and `end <= self.input_len() <= input.len()`.
                 let (start, end) =
                     unsafe { ((*ptr.add(index)).wrapping_add(1), *ptr.add(index + 1)) };
@@ -919,7 +964,9 @@ impl SpanStorage {
 unsafe fn copy_field_bytes(src: *const u8, dst: *mut u8, flen: usize) {
     // SAFETY: caller guarantees `src` and `dst` are valid non-overlapping `flen`-byte regions.
     unsafe {
+        // #[gamma::skip(cond.always_false, relational.le_to_lt, literal.int_decrement, literal.int_to_one, literal.int_to_zero, reason = "these changes only route additional lengths to the full-length memcpy fallback")]
         if flen <= 16 {
+            // #[gamma::skip(relational.ge_to_gt, literal.int_increment, reason = "at length 8 the following two 4-byte endpoint copies cover exactly the same bytes")]
             if flen >= 8 {
                 let first = src.cast::<u64>().read_unaligned();
                 let last = src.add(flen - 8).cast::<u64>().read_unaligned();
@@ -1120,7 +1167,9 @@ impl<'record> ResolvedSpans<'record> {
                 table: spans.as_ptr().cast::<u8>(),
                 fast_len: 0,
                 slow_len: spans.len(),
-                bias: 0,
+                bias:
+                // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "this representation always has fast_len zero, so get either uses Span entries without bias or returns None for an empty table")]
+                0,
                 scratch: self.scratch.as_ptr(),
                 _marker: PhantomData,
             },
@@ -1150,6 +1199,11 @@ impl<'record> ResolvedSpans<'record> {
             scratch: self.scratch,
             repr,
             marker: PhantomData,
+            #[cfg(test)]
+            remaining_limit: match self.repr {
+                ResolvedRepr::Plain { ends, .. } => ends.len() - 1,
+                ResolvedRepr::Spans(spans) => spans.len(),
+            },
         }
     }
 
@@ -1213,6 +1267,7 @@ impl<'record> ResolvedSpans<'record> {
                             input.get_unchecked(start..end)
                         };
                         let flen = field.len();
+                        // #[gamma::skip(cond.always_true, relational.lt_to_le, tag = "equivalent", reason = "when capacity already suffices Vec::reserve is a no-op; refreshing its unchanged pointer/capacity and publishing the already initialized prefix has no additional effect")]
                         if bytes_cap - bytes_len < flen {
                             // SAFETY: `bytes_len` bytes are initialized.
                             unsafe { bytes.set_len(bytes_len) };
@@ -1222,12 +1277,14 @@ impl<'record> ResolvedSpans<'record> {
                         }
                         // SAFETY: `bytes_len + flen <= bytes_cap` and `index < ends.capacity()`.
                         unsafe {
+                            // #[gamma::skip(cond.always_true, tag = "equivalent", reason = "the zero-length copy accepts the valid nonnull one-past pointers, writes nothing, and adds zero to bytes_len")]
                             if flen != 0 {
                                 copy_field_bytes(field.as_ptr(), bytes_ptr.add(bytes_len), flen);
                                 bytes_len += flen;
                             }
                             ends_ptr.add(index).write(bytes_len);
                         }
+                        // #[gamma::skip(literal.int_decrement, stmt.delete_assign, tag = "outofmem", reason = "written by cargo gamma suppress 2026-12-11")]
                         index += 1;
                     }
                     // SAFETY: `bytes_len` bytes and `fields` end offsets are initialized.
@@ -1239,6 +1296,7 @@ impl<'record> ResolvedSpans<'record> {
                 let mut rem_nulls = nulls;
                 while rem_nulls != 0 {
                     let index = rem_nulls.trailing_zeros() as usize;
+                    // #[gamma::skip(arith.sub_to_add, arith.sub_to_div, assign.and_to_or, literal.int_decrement, stmt.delete_assign, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                     rem_nulls &= rem_nulls - 1;
                     output.set_null_bit(index, true);
                 }
@@ -1266,6 +1324,7 @@ impl<'record> ResolvedSpans<'record> {
                         } else {
                             let field = resolve_span(input, scratch, span);
                             let flen = field.len();
+                            // #[gamma::skip(cond.always_true, relational.lt_to_le, tag = "equivalent", reason = "when capacity already suffices Vec::reserve is a no-op; refreshing its unchanged pointer/capacity and publishing the already initialized prefix has no additional effect")]
                             if bytes_cap - bytes_len < flen {
                                 // SAFETY: `bytes_len` bytes are initialized.
                                 unsafe { bytes.set_len(bytes_len) };
@@ -1275,6 +1334,7 @@ impl<'record> ResolvedSpans<'record> {
                             }
                             // SAFETY: `bytes_len + flen <= bytes_cap` and `index < ends.capacity()`.
                             unsafe {
+                                // #[gamma::skip(cond.always_true, tag = "equivalent", reason = "the zero-length copy accepts the valid nonnull one-past pointers, writes nothing, and adds zero to bytes_len")]
                                 if flen != 0 {
                                     copy_field_bytes(
                                         field.as_ptr(),
@@ -1295,6 +1355,7 @@ impl<'record> ResolvedSpans<'record> {
                 }
                 while low_nulls != 0 {
                     let index = low_nulls.trailing_zeros() as usize;
+                    // #[gamma::skip(arith.sub_to_add, arith.sub_to_div, assign.and_to_or, literal.int_decrement, stmt.delete_assign, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                     low_nulls &= low_nulls - 1;
                     output.set_null_bit(index, true);
                 }
@@ -1413,11 +1474,15 @@ impl Iterator for ResolvedNullIter<'_> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        match self {
+        #[cfg(test)]
+        let before = self.len();
+        let result = match self {
             Self::Plain { remaining, nulls } => {
                 if *remaining == 0 {
                     None
                 } else {
+                    #[cfg(test)]
+                    assert!(*remaining > 0);
                     *remaining -= 1;
                     let bit = (*nulls & 1) != 0;
                     *nulls >>= 1;
@@ -1425,7 +1490,17 @@ impl Iterator for ResolvedNullIter<'_> {
                 }
             }
             Self::Spans(iter) => iter.next().map(|span| span.is_null()),
-        }
+        };
+        #[cfg(test)]
+        assert!(
+            if before == 0 {
+                result.is_none() && self.len() == 0
+            } else {
+                result.is_some() && self.len() == before - 1
+            },
+            "NULL iteration must exhaust or consume exactly one field"
+        );
+        result
     }
 
     #[inline]
@@ -1484,6 +1559,8 @@ pub struct ResolvedSpanIter<'record> {
     scratch: &'record [u8],
     repr: ResolvedSpanIterRepr,
     marker: PhantomData<&'record Span>,
+    #[cfg(test)]
+    remaining_limit: usize,
 }
 
 impl<'record> Iterator for ResolvedSpanIter<'record> {
@@ -1497,12 +1574,21 @@ impl<'record> Iterator for ResolvedSpanIter<'record> {
                 if *current == *end {
                     return None;
                 }
+                #[cfg(test)]
+                assert!(*current < *end, "plain iterator exceeds its endpoint table");
+                #[cfg(test)]
+                let before = *current;
                 // SAFETY: `*current` lies within the validated `plain_ends[1..]` slice,
                 // so `current.sub(1)` lies within `plain_ends`.
                 unsafe {
                     let start = (*current.sub(1)).wrapping_add(1);
                     let finish = **current;
                     *current = current.add(1);
+                    #[cfg(test)]
+                    assert!(
+                        *current > before && *current <= *end,
+                        "plain span iterator must advance within its endpoint table"
+                    );
                     Some(self.input.get_unchecked(start..finish))
                 }
             }
@@ -1511,6 +1597,10 @@ impl<'record> Iterator for ResolvedSpanIter<'record> {
                     // gamma::skip(option.none_to_some, reason = "mutation causes non-termination or unbounded resource use")
                     return None;
                 }
+                #[cfg(test)]
+                assert!(*current < *end, "iterator exceeds its span table");
+                #[cfg(test)]
+                let before = *current;
                 // SAFETY: `current..end` is the original validated span slice, and
                 // each successful call advances `current` by exactly one element.
                 let span = unsafe {
@@ -1519,6 +1609,11 @@ impl<'record> Iterator for ResolvedSpanIter<'record> {
                     // gamma::skip(stmt.delete_assign, reason = "mutation causes non-termination or unbounded resource use")
                     // gamma::skip(literal.int_decrement, reason = "mutation causes non-termination or unbounded resource use")
                     *current = current.add(1);
+                    #[cfg(test)]
+                    assert!(
+                        *current > before && *current <= *end,
+                        "span iterator must advance within its span table"
+                    );
                     span
                 };
                 Some(resolve_span(self.input, self.scratch, span))
@@ -1534,11 +1629,20 @@ impl<'record> Iterator for ResolvedSpanIter<'record> {
         match self.repr {
             ResolvedSpanIterRepr::Plain { mut current, end } => {
                 while current != end {
+                    #[cfg(test)]
+                    let before = current;
+                    #[cfg(test)]
+                    assert!(current < end, "plain fold exceeds its endpoint table");
                     // SAFETY: `current` lies within the validated `plain_ends[1..]` slice.
                     let field = unsafe {
                         let start = (*current.sub(1)).wrapping_add(1);
                         let finish = *current;
                         current = current.add(1);
+                        #[cfg(test)]
+                        assert!(
+                            current > before && current <= end,
+                            "plain span fold must advance within its endpoint table"
+                        );
                         self.input.get_unchecked(start..finish)
                     };
                     init = f(init, field);
@@ -1546,10 +1650,19 @@ impl<'record> Iterator for ResolvedSpanIter<'record> {
             }
             ResolvedSpanIterRepr::Spans { mut current, end } => {
                 while current != end {
+                    #[cfg(test)]
+                    let before = current;
+                    #[cfg(test)]
+                    assert!(current < end, "span fold exceeds its span table");
                     // SAFETY: `current..end` is the original validated span slice.
                     let span = unsafe {
                         let span = *current;
                         current = current.add(1);
+                        #[cfg(test)]
+                        assert!(
+                            current > before && current <= end,
+                            "span fold must advance within its span table"
+                        );
                         span
                     };
                     init = f(init, resolve_span(self.input, self.scratch, span));
@@ -1560,6 +1673,7 @@ impl<'record> Iterator for ResolvedSpanIter<'record> {
     }
 
     fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        // #[gamma::skip(relational.ge_to_gt, tag = "equivalent", reason = "at equality advancing by the remaining length places current at the same valid one-past end, and next returns None without dereferencing it")]
         if n >= self.len() {
             match &mut self.repr {
                 ResolvedSpanIterRepr::Plain { current, end } => *current = *end,
@@ -1581,7 +1695,6 @@ impl<'record> Iterator for ResolvedSpanIter<'record> {
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        // gamma::skip(arith.sub_to_add, reason = "mutation causes non-termination or unbounded resource use")
         let remaining = match self.repr {
             ResolvedSpanIterRepr::Plain { current, end } => {
                 (end as usize - current as usize) / mem::size_of::<usize>()
@@ -1590,6 +1703,11 @@ impl<'record> Iterator for ResolvedSpanIter<'record> {
                 (end as usize - current as usize) / mem::size_of::<Span>()
             }
         };
+        #[cfg(test)]
+        assert!(
+            remaining <= self.remaining_limit,
+            "iterator reservation exceeds its original endpoint table"
+        );
         (remaining, Some(remaining))
     }
 }
@@ -1664,6 +1782,11 @@ fn resolve_span<'record>(
     // constructing this view.
     unsafe { source.get_unchecked(start..end) }
 }
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[cfg(test)]
+#[path = "span_tests.rs"]
+mod focused_tests;
 
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[cfg(test)]

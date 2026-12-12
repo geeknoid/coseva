@@ -21,6 +21,43 @@ mod common;
 use common::FailingReader;
 
 #[test]
+fn slice_seek_returns_initial_discovery_errors_without_panicking() {
+    for (input, options, expected) in [
+        (
+            b"bad\"header\nvalue\n".as_slice(),
+            ParseOptions::new(),
+            ErrorKind::UnexpectedQuote,
+        ),
+        (
+            b"bad\"value\nlater\n".as_slice(),
+            ParseOptions::new()
+                .headers(Headers::None)
+                .field_count(FieldCount::MatchFirst),
+            ErrorKind::UnexpectedQuote,
+        ),
+        (
+            b"\"unfinished".as_slice(),
+            ParseOptions::new()
+                .headers(Headers::None)
+                .field_count(FieldCount::MatchFirst),
+            ErrorKind::UnterminatedQuotedField,
+        ),
+    ] {
+        let mut reader = SliceReader::with_options(input, FormatOptions::CSV, options)
+            .expect("valid configuration");
+        let error = reader
+            .seek(coseva::Location {
+                byte: input.len(),
+                line: 1,
+                ..coseva::Location::UNKNOWN
+            })
+            .expect_err("seek must discover the malformed first record");
+        assert_eq!(error.kind(), expected);
+        assert_eq!(reader.failure().expect("latched error").kind(), expected);
+    }
+}
+
+#[test]
 fn rejected_bom_stops_filtered_reads_and_seeks() -> Result<(), Box<dyn StdError>> {
     let input = b"\xef\xbb\xbfno\nmatch\n";
     let start = coseva::Location {

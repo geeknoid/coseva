@@ -10,13 +10,21 @@ use core::arch::x86_64::{
     _mm256_xor_si256,
 };
 
+#[cfg(target_arch = "x86_64")]
 const PRIME32_1: u32 = 0x9E37_79B1;
+#[cfg(target_arch = "x86_64")]
 const PRIME32_2: u32 = 0x85EB_CA77;
+#[cfg(target_arch = "x86_64")]
 const PRIME32_3: u32 = 0xC2B2_AE3D;
+#[cfg(target_arch = "x86_64")]
 const PRIME64_1: u64 = 0x9E37_79B1_85EB_CA87;
+#[cfg(target_arch = "x86_64")]
 const PRIME64_2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+#[cfg(target_arch = "x86_64")]
 const PRIME64_3: u64 = 0x1656_67B1_9E37_79F9;
+#[cfg(target_arch = "x86_64")]
 const PRIME64_4: u64 = 0x85EB_CA77_C2B2_AE63;
+#[cfg(target_arch = "x86_64")]
 const PRIME64_5: u64 = 0x27D4_EB2F_1656_67C5;
 #[cfg(target_arch = "x86_64")]
 const PRIME_MX1: u64 = 0x1656_6791_9E37_79F9;
@@ -35,9 +43,12 @@ const BLOCK_LEN: usize = STRIPE_LEN * STRIPES_PER_BLOCK;
 const SECRET_LASTACC_START: usize = 7;
 #[cfg(target_arch = "x86_64")]
 const SECRET_MERGEACCS_START: usize = 11;
+#[cfg(target_arch = "x86_64")]
 const MIDSIZE_MAX: usize = 240;
+#[cfg(any(test, target_arch = "x86_64"))]
 const INTERNAL_BUF_LEN: usize = 256;
 
+#[cfg(target_arch = "x86_64")]
 const INIT_ACC: [u64; 8] = [
     PRIME32_3 as u64,
     PRIME64_1,
@@ -282,28 +293,34 @@ unsafe fn xxh3_128_long_avx2(data: &[u8]) -> u128 {
 /// AVX2 is supported; returns `None` otherwise so callers can delegate to the
 /// fallback implementation.
 #[inline]
+#[cfg(target_arch = "x86_64")]
 pub fn try_xxh3_128_long(data: &[u8]) -> Option<u128> {
-    #[cfg(target_arch = "x86_64")]
     if data.len() > MIDSIZE_MAX && crate::search::avx2_available() {
         // SAFETY: AVX2 support verified and `data.len() > 240`.
         return Some(unsafe { xxh3_128_long_avx2(data) });
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = data;
+    None
+}
+
+/// No AVX2 backend exists on this target; the caller must use its fallback.
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+pub fn try_xxh3_128_long(_: &[u8]) -> Option<u128> {
     None
 }
 
 /// Whether runtime-dispatched AVX2 XXH3 acceleration is available.
+#[cfg(target_arch = "x86_64")]
 #[inline]
 pub fn avx2_xxh3_available() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        crate::search::avx2_available()
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        false
-    }
+    crate::search::avx2_available()
+}
+
+/// AVX2 acceleration is unavailable on non-x86 targets.
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+pub fn avx2_xxh3_available() -> bool {
+    false
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -426,13 +443,7 @@ unsafe fn finalize_stream_avx2(
 /// returns `Err(short_bytes)` so the caller hashes the buffered slice directly.
 #[repr(align(32))]
 #[derive(Debug)]
-#[cfg_attr(
-    not(target_arch = "x86_64"),
-    expect(
-        dead_code,
-        reason = "AVX2 accumulator fields are only updated on x86_64"
-    )
-)]
+#[cfg(target_arch = "x86_64")]
 pub struct Avx2Xxh3 {
     acc: [u64; 8],
     buf: [u8; INTERNAL_BUF_LEN],
@@ -441,6 +452,24 @@ pub struct Avx2Xxh3 {
     total_len: u64,
 }
 
+#[inline]
+#[cfg(any(test, target_arch = "x86_64"))]
+fn buffer_xxh3_update(
+    input: &[u8],
+    buffer: &mut [u8; INTERNAL_BUF_LEN],
+    buffered: &mut usize,
+    total_len: &mut u64,
+) -> bool {
+    *total_len += input.len() as u64;
+    if *buffered + input.len() > INTERNAL_BUF_LEN {
+        return false;
+    }
+    buffer[*buffered..*buffered + input.len()].copy_from_slice(input);
+    *buffered += input.len();
+    true
+}
+
+#[cfg(target_arch = "x86_64")]
 impl Avx2Xxh3 {
     /// Create a fresh streaming hasher. Only construct when [`avx2_xxh3_available`]
     /// is true.
@@ -458,50 +487,44 @@ impl Avx2Xxh3 {
     /// Feed `input` into the hasher.
     #[inline]
     pub fn update(&mut self, input: &[u8]) {
-        if input.is_empty() {
+        if buffer_xxh3_update(input, &mut self.buf, &mut self.buf_len, &mut self.total_len) {
             return;
         }
-        self.total_len += input.len() as u64;
-        if self.buf_len + input.len() <= INTERNAL_BUF_LEN {
-            self.buf[self.buf_len..self.buf_len + input.len()].copy_from_slice(input);
-            self.buf_len += input.len();
-        } else {
-            #[cfg(target_arch = "x86_64")]
-            {
-                let mut input = input;
-                debug_assert!(crate::search::avx2_available());
-                if self.buf_len > 0 {
-                    let take = INTERNAL_BUF_LEN - self.buf_len;
-                    self.buf[self.buf_len..INTERNAL_BUF_LEN].copy_from_slice(&input[..take]);
-                    input = &input[take..];
-                    // SAFETY: AVX2 is available and `self.buf` has 256 bytes (4 stripes).
-                    unsafe {
-                        consume_stripes_avx2(
-                            &mut self.acc,
-                            &mut self.nb_stripes,
-                            self.buf.as_ptr(),
-                            INTERNAL_BUF_LEN / STRIPE_LEN,
-                        );
-                    }
-                    self.buf_len = 0;
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut input = input;
+            debug_assert!(crate::search::avx2_available());
+            if self.buf_len > 0 {
+                let take = INTERNAL_BUF_LEN - self.buf_len;
+                self.buf[self.buf_len..INTERNAL_BUF_LEN].copy_from_slice(&input[..take]);
+                input = &input[take..];
+                // SAFETY: AVX2 is available and `self.buf` has 256 bytes (4 stripes).
+                unsafe {
+                    consume_stripes_avx2(
+                        &mut self.acc,
+                        &mut self.nb_stripes,
+                        self.buf.as_ptr(),
+                        INTERNAL_BUF_LEN / STRIPE_LEN,
+                    );
                 }
-                if input.len() > INTERNAL_BUF_LEN {
-                    let nb_stripes = (input.len() - STRIPE_LEN) / STRIPE_LEN;
-                    let consumed = nb_stripes * STRIPE_LEN;
-                    // SAFETY: AVX2 is available and `consumed <= input.len() - 64`.
-                    unsafe {
-                        consume_stripes_avx2(
-                            &mut self.acc,
-                            &mut self.nb_stripes,
-                            input.as_ptr(),
-                            nb_stripes,
-                        );
-                    }
-                    input = &input[consumed..];
-                }
-                self.buf[..input.len()].copy_from_slice(input);
-                self.buf_len = input.len();
+                self.buf_len = 0;
             }
+            if input.len() > INTERNAL_BUF_LEN {
+                let nb_stripes = (input.len() - STRIPE_LEN) / STRIPE_LEN;
+                let consumed = nb_stripes * STRIPE_LEN;
+                // SAFETY: AVX2 is available and `consumed <= input.len() - 64`.
+                unsafe {
+                    consume_stripes_avx2(
+                        &mut self.acc,
+                        &mut self.nb_stripes,
+                        input.as_ptr(),
+                        nb_stripes,
+                    );
+                }
+                input = &input[consumed..];
+            }
+            self.buf[..input.len()].copy_from_slice(input);
+            self.buf_len = input.len();
         }
     }
 
@@ -530,16 +553,17 @@ impl Avx2Xxh3 {
                 )
             })
         }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            Err(&self.buf[..self.buf_len])
-        }
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 impl Default for Avx2Xxh3 {
     #[inline]
     fn default() -> Self {
         Self::new()
     }
 }
+
+#[cfg(test)]
+#[path = "xxh3_tests.rs"]
+mod focused_tests;

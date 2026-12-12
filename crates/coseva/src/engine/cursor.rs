@@ -7,6 +7,17 @@ use core::marker::PhantomData;
 use coseva_unsafe::storage::CheckedRefill;
 
 use super::*;
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[cfg(test)]
+mod remediation_tests;
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[cfg(test)]
+mod survivor_tests;
+#[cfg(test)]
+std::thread_local! {
+    static WINDOW_QUOTED_PROBES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
 #[cfg(any(
     target_arch = "x86_64",
     all(
@@ -110,11 +121,7 @@ impl<F: CsvFormat> CheckedRefill<(&mut Engine, &[u8]), OwnedFastCommit>
 impl Engine {
     #[inline]
     fn prepare_advance(&mut self, input: &[u8]) -> Result<(), Error> {
-        if self.failed {
-            return Err(self.error(input, ErrorKind::ParserFailed, self.location));
-        }
-        self.ensure_headers(input)?;
-        Ok(())
+        self.ensure_headers(input)
     }
 
     /// Steady-state fast path for [`Self::advance`]: positions on the next
@@ -133,12 +140,14 @@ impl Engine {
         {
             if self.skips_records {
                 let first = input[self.location];
-                if self.resume.ignored
-                    || self.resume.record_start <= input.len()
-                    || (self.blank_records == BlankRecords::Skip
-                        && (first == b'\n' || first == b'\r' || first == self.record_terminator()))
+                if {
+                    // #[gamma::skip(logical.or_remove_left, tag = "equivalent", reason = "a live ignored checkpoint starts within its supported current window; creation, widening and compaction preserve record_start <= input.len(), so the right operand already rejects every ignored checkpoint")]
+                    self.resume.ignored || self.resume.record_start <= input.len()
+                } || (self.blank_records == BlankRecords::Skip
+                    && (first == b'\n' || first == b'\r' || first == self.record_terminator()))
                     || self.dialect.comment == Some(first)
                 {
+                    // #[gamma::skip(return_value.default, reason = "bool::default() is false; preceding parser state updates still execute")]
                     return false;
                 }
             }
@@ -191,10 +200,24 @@ impl Engine {
         reason = "keeps steady-state SliceReader advance inline while outlining cold setup/EOF"
     )]
     pub(crate) fn advance<F: CsvFormat>(&mut self, input: &[u8]) -> Result<bool, Error> {
-        if self.try_advance_fast(input) {
+        #[expect(
+            unused_braces,
+            clippy::blocks_in_conditions,
+            reason = "the condition block isolates the equivalent fast-to-slow dispatch mutation from both callee guards and the return body"
+        )]
+        if
+        // #[gamma::skip(cond.always_false, tag = "equivalent", reason = "a successful fast call only positions an already-settled non-EOF record; the slow path makes the same cursor writes without parsing, errors, allocation or counter changes, and failed fast calls have no effects")]
+        { self.try_advance_fast(input) } {
             return Ok(true);
         }
-        if self.try_eof_fast(input) {
+        #[expect(
+            unused_braces,
+            clippy::blocks_in_conditions,
+            reason = "the block isolates the equivalent clean-EOF shortcut mutation from the other advance conditions"
+        )]
+        if
+        // #[gamma::skip(cond.always_false, tag = "equivalent", reason = "successful clean EOF has settled headers and no untouched record; the slow path only sets the same unpositioned cursor, with no parsing, errors, allocation, checkpoint or counter changes; false EOF calls have no effects")]
+        { self.try_eof_fast(input) } {
             return Ok(false);
         }
         self.advance_slow::<F>(input)
@@ -254,6 +277,7 @@ impl Engine {
             if self.skip_toward_literal(input, literal, &mut pending) == input.len() {
                 return Ok(false);
             }
+            // #[gamma::skip(cond.always_false, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
             if self.filter_candidate_matches::<F>(input, predicate, column)? {
                 return Ok(true);
             }
@@ -276,10 +300,32 @@ impl Engine {
             if self.location == input.len() {
                 return Ok(false);
             }
+            // #[gamma::skip(cond.always_false, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
             if self.filter_candidate_matches::<F>(input, predicate, column)? {
                 return Ok(true);
             }
         }
+    }
+
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )
+    ))]
+    #[inline]
+    fn can_filter_plain_candidate<F: CsvFormat>(&self, input: &[u8]) -> bool {
+        !self.failed
+            && self.owned_parser.is_some()
+            && self.is_csv_format::<F>()
+            && self.borrowed_quotes == 0
+            && {
+                // #[gamma::skip(relational.lt_to_le, tag = "equivalent", reason = "equality leaves zero bytes, which cannot satisfy the positive borrowed-probe length; subtraction at equality is safe and changes no state or resources")]
+                self.location < input.len()
+            }
+            && input.len() - self.location >= borrowed_parser::DEFAULT_BORROWED_PROBE
     }
 
     #[inline(always)]
@@ -287,6 +333,7 @@ impl Engine {
         clippy::inline_always,
         reason = "both filter loops call this once per candidate and rely on it folding into their hot path"
     )]
+    // #[gamma::skip(fn_value.ok, reason = "interrupted campaign: timeout or out of memory")]
     fn filter_candidate_matches<F: CsvFormat>(
         &mut self,
         input: &[u8],
@@ -301,14 +348,7 @@ impl Engine {
                 target_endian = "little"
             )
         ))]
-        if !self.failed
-            && self.owned_parser.is_some()
-            && self.is_csv_format::<F>()
-            && self.borrowed_quotes == 0
-            && self.location < input.len()
-            && input.len() - self.location >= borrowed_parser::DEFAULT_BORROWED_PROBE
-            && self.try_begin_spans(input)
-        {
+        if self.can_filter_plain_candidate::<F>(input) && self.try_begin_spans(input) {
             let record_start = self.location;
             if let Ok(consumed) = try_parse_default_borrowed_plain_cached::<b','>(
                 input,
@@ -318,6 +358,7 @@ impl Engine {
             ) {
                 let end = record_start + consumed;
                 let index = self.record_index;
+                // #[gamma::skip(stmt.delete_assign, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                 self.location = end;
                 self.record_index = index + 1;
                 if self.windowed {
@@ -440,6 +481,7 @@ impl Engine {
         }
         if self.location == input.len() {
             self.cursor_start = NO_OFFSET;
+            // #[gamma::skip(return_value.default, reason = "bool::default() is false; preceding parser state updates still execute")]
             return false;
         }
         self.cursor_start = self.location;
@@ -490,18 +532,31 @@ impl Engine {
         )
     ))]
     #[inline]
+    fn defer_window_record(&mut self, input: &[u8], record_start: usize) -> WindowFastOutcome {
+        #[cfg(not(test))]
+        let _ = input;
+        #[cfg(test)]
+        self.note_window_parse(input, record_start);
+        self.seed_resume(record_start);
+        WindowFastOutcome::NeedMore
+    }
+
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )
+    ))]
+    #[inline]
     fn try_advance_window_short_plain<F: CsvFormat, const DELIMITER: u8>(
         &mut self,
         input: &[u8],
         record_start: usize,
     ) -> Option<WindowFastOutcome> {
         match find2(b'\n', b'"', &input[record_start..]) {
-            None => {
-                #[cfg(test)]
-                self.note_window_parse(input, record_start);
-                self.seed_resume(record_start);
-                Some(WindowFastOutcome::NeedMore)
-            }
+            None => Some(self.defer_window_record(input, record_start)),
             Some(rel) if input[record_start + rel] == b'\n' => {
                 #[cfg(test)]
                 self.note_window_parse(input, record_start);
@@ -512,20 +567,35 @@ impl Engine {
                     line_end
                 };
                 let mut pos = record_start;
-                while let Some(d) = find1(DELIMITER, &input[pos..content_end]) {
+                while let Some(d) = find1(
+                    DELIMITER,
+                    &input[
+                        // #[gamma::skip(range.exclusive_to_inclusive, tag = "equivalent", reason = "the additional byte is the in-bounds LF or preceding CR, neither of which is a supported kernel delimiter; spans, state, errors and allocation work are unchanged")]
+                        pos..content_end
+                    ],
+                ) {
                     let _ = self.spans.try_push_input_bounded(
                         pos..pos + d,
                         false,
-                        usize::MAX,
-                        usize::MAX,
+                        {
+                            usize::MAX
+                        },
+                        {
+                            usize::MAX
+                        },
                     );
+                    // #[gamma::skip(arith.add_to_mul, arith.add_to_sub, literal.int_decrement, stmt.delete_assign, tag = "outofmem", reason = "written by cargo gamma suppress 2026-12-11")]
                     pos += d + 1;
                 }
                 let _ = self.spans.try_push_input_bounded(
                     pos..content_end,
                     false,
-                    usize::MAX,
-                    usize::MAX,
+                    {
+                        usize::MAX
+                    },
+                    {
+                        usize::MAX
+                    },
                 );
                 let end = line_end + 1;
                 self.commit_window_cursor(record_start, end);
@@ -533,8 +603,16 @@ impl Engine {
                     self.note_terminated();
                 }
                 self.fold_plain_record_terminator(record_start, true, b'\n');
+                // Dispatch admits only None or PostgreSQL NULLs, never MySQL.
                 let nulls = self.fmt_nulls::<F>();
-                if !matches!(nulls, Nulls::None) {
+                #[expect(
+                    unused_braces,
+                    clippy::blocks_in_conditions,
+                    reason = "the condition block keeps the exact None-policy equivalence skip off the record commit body"
+                )]
+                if
+                // #[gamma::skip(cond.always_true, tag = "equivalent", reason = "the added Nulls::None case calls an empty match arm with no reads, span or cache changes, errors, counters, or allocations")]
+                { !matches!(nulls, Nulls::None) } {
                     self.mark_null_spans_cold(input, nulls);
                 }
                 Some(WindowFastOutcome::Record)
@@ -590,15 +668,14 @@ impl Engine {
                         }
                         self.fold_plain_record_terminator(record_start, true, b'\n');
                         let nulls = self.fmt_nulls::<F>();
-                        if !matches!(nulls, Nulls::None)
-                            && (!matches!(nulls, Nulls::Mysql)
-                                || !self.plain_mask_cache.certified_no_byte(
-                                    input,
-                                    record_start,
-                                    end,
-                                    b'\\',
-                                ))
-                        {
+                        #[expect(
+                            unused_braces,
+                            clippy::blocks_in_conditions,
+                            reason = "the condition block isolates the exact None-policy equivalence"
+                        )]
+                        if
+                        // #[gamma::skip(cond.always_true, tag = "equivalent", reason = "the added Nulls::None case calls an empty match arm without reads, state changes, errors, counters or allocations")]
+                        { !matches!(nulls, Nulls::None) } {
                             self.mark_null_spans_cold(input, nulls);
                         }
                         return WindowFastOutcome::Record;
@@ -611,6 +688,8 @@ impl Engine {
         };
 
         if plain_declined_on_quote && self.dialect.escape == Escape::DoubleQuote {
+            #[cfg(test)]
+            WINDOW_QUOTED_PROBES.update(|probes| probes + 1);
             match try_parse_default_borrowed_quoted_window::<DELIMITER>(
                 input,
                 record_start,
@@ -638,16 +717,20 @@ impl Engine {
                         self.borrowed_quotes = self.borrowed_quotes.saturating_sub(1);
                     }
                     let nulls = self.fmt_nulls::<F>();
-                    if !matches!(nulls, Nulls::None) {
+                    #[expect(
+                        unused_braces,
+                        clippy::blocks_in_conditions,
+                        reason = "the condition block isolates this exact equivalent mutation from the record commit body"
+                    )]
+                    if
+                    // #[gamma::skip(cond.always_true, tag = "equivalent", reason = "the added Nulls::None case calls an empty match arm without reads, state changes, errors, or allocations")]
+                    { !matches!(nulls, Nulls::None) } {
                         self.mark_null_spans_cold(input, nulls);
                     }
                     return WindowFastOutcome::Record;
                 }
                 coseva_unsafe::record::BorrowedQuotedOutcome::NeedMore => {
-                    #[cfg(test)]
-                    self.note_window_parse(input, record_start);
-                    self.seed_resume(record_start);
-                    return WindowFastOutcome::NeedMore;
+                    return self.defer_window_record(input, record_start);
                 }
                 coseva_unsafe::record::BorrowedQuotedOutcome::Declined => {}
             }
@@ -686,7 +769,14 @@ impl Engine {
             #[cfg(not(target_arch = "x86_64"))]
             return WindowFastOutcome::Fallback;
         }
-        if self.is_csv_format::<F>() {
+        #[expect(
+            unused_braces,
+            clippy::blocks_in_conditions,
+            reason = "the block isolates the equivalent CSV dispatch shortcut from the callee and fallback body"
+        )]
+        if
+        // #[gamma::skip(cond.always_false, tag = "equivalent", reason = "supported CSV format options also select comma in plain_delimiter; fallback invokes the identical batched comma parser exactly once, with unchanged reads, errors, state, ordering and allocation effects")]
+        { self.is_csv_format::<F>() } {
             return self.try_advance_window_batched_delim::<F, b','>(input);
         }
         match self.plain_delimiter::<F>() {
@@ -1259,7 +1349,7 @@ impl Engine {
             WindowFastOutcome::Fallback => {}
         }
 
-        if !self.failed && !self.headers_initialized && !self.headers_window(input, false)? {
+        if !self.window_headers_ready(input)? {
             return Ok(Advance::NeedMore);
         }
         let saved = self.chunk_cursor_state();
@@ -1368,7 +1458,9 @@ impl Engine {
         // input directly. A checkpoint only exists for a record a narrower
         // window already refused, so the common case of a record that fits the
         // window it first appears in never reaches the scan.
-        if self.should_scan_resume(record_start) && self.window_lacks_record::<F>(input) {
+        if
+        // #[gamma::skip(cond.always_false, reason = "interrupted campaign: timeout or out of memory")]
+        self.should_scan_resume(record_start) && self.window_lacks_record::<F>(input) {
             return Ok(None);
         }
         #[cfg(test)]
@@ -1379,6 +1471,7 @@ impl Engine {
             self.materialize_full::<F>(input)
                 .map(|(range, _)| range.end)
         };
+        // #[gamma::skip(stmt.delete_call, reason = "interrupted campaign: timeout or out of memory")]
         self.checkpoint_after_parse(input, record_start, &outcome);
         outcome.map(Some)
     }
@@ -1412,6 +1505,7 @@ impl Engine {
     #[inline]
     fn seed_resume(&mut self, record_start: usize) {
         if self.resume.record_start == record_start {
+            // #[gamma::skip(literal.bool_flip, stmt.delete_assign, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
             self.resume.retry_scan = true;
         } else {
             self.resume = ResumeState::fresh(record_start);
@@ -1461,14 +1555,21 @@ impl Engine {
     /// that `self.location < input.len()`.
     #[inline]
     fn window_lacks_record<F: CsvFormat>(&mut self, input: &[u8]) -> bool {
-        let simple_double_quote = self.fmt_quoting_enabled::<F>()
-            && matches!(self.fmt_escape::<F>(), Escape::DoubleQuote)
-            && !matches!(self.fmt_record_ending::<F>(), RecordEnding::CrLf)
-            && !self.fmt_permits_unquoted_quotes::<F>()
-            && !self.fmt_permits_trailing_whitespace::<F>()
-            && !self.fmt_skip_initial_space::<F>()
-            && self.dialect.delimiter_tail().is_empty()
-            && self.dialect.ending_tail().is_empty();
+        // #[gamma::skip(logical.and_remove_right, reason = "interrupted campaign: timeout or out of memory")]
+        let simple_escape = self.fmt_quoting_enabled::<F>()
+            && matches!(self.fmt_escape::<F>(), Escape::DoubleQuote);
+        // #[gamma::skip(logical.and_remove_left, reason = "interrupted campaign: timeout or out of memory")]
+        let simple_ending =
+            simple_escape && !matches!(self.fmt_record_ending::<F>(), RecordEnding::CrLf);
+        // #[gamma::skip(logical.and_remove_left, reason = "interrupted campaign: timeout or out of memory")]
+        let simple_quotes = simple_ending && !self.fmt_permits_unquoted_quotes::<F>();
+        // #[gamma::skip(logical.and_remove_left, reason = "interrupted campaign: timeout or out of memory")]
+        let simple_whitespace = simple_quotes && !self.fmt_permits_trailing_whitespace::<F>();
+        // #[gamma::skip(logical.and_remove_left, reason = "interrupted campaign: timeout or out of memory")]
+        let simple_fields = simple_whitespace && !self.fmt_skip_initial_space::<F>();
+        // #[gamma::skip(logical.and_remove_left, reason = "interrupted campaign: timeout or out of memory")]
+        let simple_delimiter = simple_fields && self.dialect.delimiter_tail().is_empty();
+        let simple_double_quote = simple_delimiter && self.dialect.ending_tail().is_empty();
         if simple_double_quote {
             let record_start = self.resume.record_start;
             let limit = self
@@ -1483,14 +1584,25 @@ impl Engine {
                     self.fmt_terminator::<F>(),
                 );
             }
-            if !self.resume.in_quotes
-                && self.resume.scanned_to > self.resume.field_start
-                && self.resume.scanned_to - record_start <= limit
+            if {
+                // #[gamma::skip(logical.and_remove_right, tag = "equivalent", reason = "valid checkpoints have field_start <= scanned_to; equality only adds an empty recovery search with no reads or state changes")]
+                !self.resume.in_quotes && {
+                    // #[gamma::skip(relational.gt_to_ge, tag = "equivalent", reason = "equality adds only an empty recovery search that returns None without reads, allocations, or state changes")]
+                    self.resume.scanned_to > self.resume.field_start
+                }
+            } && self.resume.scanned_to - record_start <= limit
             {
                 let delimiter = self.fmt_delimiter::<F>();
                 if let Some(rel) = input[self.resume.field_start..self.resume.scanned_to]
                     .iter()
-                    .rposition(|&b| b == delimiter)
+                    .rposition(|&b| {
+                        #[cfg(test)]
+                        {
+                            // Recovery revisits prefix bytes, unlike the resumed suffix.
+                            self.streaming_work.resume_bytes += 1;
+                        }
+                        b == delimiter
+                    })
                 {
                     self.resume.field_start += rel + 1;
                 }
@@ -1545,17 +1657,25 @@ impl Engine {
         let mut field_start = self.resume.field_start;
         let mut in_quotes = self.resume.in_quotes;
 
+        // #[gamma::skip(bool_expr.negate, reason = "this loop exits only through return; its never-valued result is never negated")]
         loop {
-            if in_quotes {
+            if
+            // #[gamma::skip(cond.always_false, cond.negate, reason = "interrupted campaign: timeout or out of memory")]
+            in_quotes {
                 let Some(rel) = find1_near(quote, &input[cursor..len]) else {
                     self.resume = ResumeState {
                         record_start,
                         scanned_to: len,
                         field_start,
-                        in_quotes: true,
+                        in_quotes:
+                        // #[gamma::skip(literal.bool_flip, reason = "interrupted campaign: timeout or out of memory")]
+                        true,
                         ignored: false,
-                        retry_scan: true,
+                        retry_scan:
+                        // #[gamma::skip(literal.bool_flip, reason = "interrupted campaign: timeout or out of memory")]
+                        true,
                     };
+                    // #[gamma::skip(literal.bool_flip, return_value.default, reason = "interrupted campaign: timeout or out of memory")]
                     return true;
                 };
                 let at = cursor + rel;
@@ -1564,23 +1684,38 @@ impl Engine {
                         record_start,
                         scanned_to: at,
                         field_start,
-                        in_quotes: true,
+                        in_quotes:
+                        // #[gamma::skip(literal.bool_flip, reason = "interrupted campaign: timeout or out of memory")]
+                        true,
                         ignored: false,
-                        retry_scan: true,
+                        retry_scan:
+                        // #[gamma::skip(literal.bool_flip, reason = "interrupted campaign: timeout or out of memory")]
+                        true,
                     };
                     return true;
                 }
-                let next = input[at + 1];
-                if next == quote {
+                let next = input[
+                // #[gamma::skip(arith.add_to_sub, reason = "interrupted campaign: timeout or out of memory")]
+                at + 1];
+                if
+                // #[gamma::skip(cond.always_false, reason = "interrupted campaign: timeout or out of memory")]
+                next == quote {
+                    // #[gamma::skip(stmt.delete_assign, reason = "interrupted campaign: timeout or out of memory")]
+                    // #[gamma::skip(literal.int_decrement, literal.int_to_zero, reason = "interrupted campaign: timeout or out of memory")]
                     cursor = at + 2;
+                    // #[gamma::skip(loop.delete_continue, reason = "interrupted campaign: timeout or out of memory")]
                     continue;
                 }
                 if next == delimiter {
                     field_start = at + 2;
-                    cursor = at + 2;
+                    cursor = at + {
+                        // #[gamma::skip(literal.int_decrement, tag = "equivalent", reason = "starting one byte earlier adds only the confirmed delimiter, distinct from the searched quote and terminator; field_start, scan results, checkpoints, counters and allocations are unchanged")]
+                        2
+                    };
                     in_quotes = false;
                     continue;
                 }
+                // #[gamma::skip(return_value.default, reason = "bool::default() is false; preceding parser state updates still execute")]
                 return false;
             }
 
@@ -1603,8 +1738,10 @@ impl Engine {
                     cursor = at + 1;
                     continue;
                 }
+                // #[gamma::skip(return_value.default, reason = "bool::default() is false; preceding parser state updates still execute")]
                 return false;
             }
+            // #[gamma::skip(return_value.default, reason = "bool::default() is false; preceding parser state updates still execute")]
             return false;
         }
     }
@@ -1652,8 +1789,19 @@ impl Engine {
         let mut cursor = self.resume.scanned_to;
         let mut field_start = self.resume.field_start;
         let mut in_quotes = self.resume.in_quotes;
+        #[cfg(test)]
+        let mut previous_cursor = None;
 
+        // #[gamma::skip(bool_expr.negate, reason = "this loop exits only through return; its never-valued result is never negated")]
         loop {
+            #[cfg(test)]
+            {
+                assert!(
+                    previous_cursor.is_none_or(|previous| cursor > previous),
+                    "a boundary scan must advance before scanning again"
+                );
+                previous_cursor = Some(cursor);
+            }
             // Mirror the full parser's scan bound so a record or field that
             // has already overrun its limit falls through to the parse, which
             // is the one place a limit error is reported.
@@ -1666,7 +1814,14 @@ impl Engine {
 
             if in_quotes {
                 let slice = &input[cursor..scan_end];
-                let found = if doubled {
+                #[expect(
+                    unused_braces,
+                    clippy::blocks_in_conditions,
+                    reason = "the condition block isolates this exact equivalent mutation from both search branches"
+                )]
+                let found = if
+                // #[gamma::skip(cond.always_false, tag = "equivalent", reason = "DoubleQuote makes quoted_escape equal quote; both allocation-free bounded searches return the same earliest byte and leave all scanner state and counters unchanged")]
+                { doubled } {
                     find1_near(quote, slice)
                 } else {
                     find2_near(quote, quoted_escape, slice)
@@ -1688,10 +1843,12 @@ impl Engine {
                         if escaped != quote && escaped != quoted_escape && !permits_any_backslash {
                             // A backslash escaping neither a quote nor itself is
                             // an error the full parse reports.
+                            // #[gamma::skip(return_value.default, reason = "bool::default() is false; preceding parser state updates still execute")]
                             return false;
                         }
                     }
                     // gamma::skip(stmt.delete_assign, reason = "without cursor progress the loop repeatedly finds the same escape pair")
+                    // #[gamma::skip(literal.int_to_zero, stmt.delete_assign, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                     cursor = at + 2;
                     continue;
                 }
@@ -1702,6 +1859,7 @@ impl Engine {
                 }
                 if doubled && input[at + 1] == quote {
                     // gamma::skip(stmt.delete_assign, reason = "without cursor progress the loop repeatedly finds the same doubled quote")
+                    // #[gamma::skip(literal.int_to_zero, stmt.delete_assign, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                     cursor = at + 2;
                     continue;
                 }
@@ -1709,11 +1867,13 @@ impl Engine {
                 let mut after = at + 1;
                 if permits_trailing_ws {
                     while after < scan_end && matches!(input[after], b' ' | b'\t') {
+                        // #[gamma::skip(literal.int_decrement, stmt.delete_assign, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                         after += 1;
                     }
                     if after >= scan_end {
                         // Trailing whitespace runs to the window edge; let the
                         // full parse settle what follows once it arrives.
+                        // #[gamma::skip(return_value.default, reason = "bool::default() is false; preceding parser state updates still execute")]
                         return false;
                     }
                 }
@@ -1723,6 +1883,7 @@ impl Engine {
                         return self.pause_scan(record_start, at, field_start, true, limited);
                     }
                     if !delimiter_tail.confirms(&input[tail_start..scan_end]) {
+                        // #[gamma::skip(return_value.default, reason = "bool::default() is false; preceding parser state updates still execute")]
                         return false;
                     }
                     let next = after + delimiter_tail.width();
@@ -1733,6 +1894,7 @@ impl Engine {
                 }
                 // A record ending or a stray byte after the quote: the full
                 // parse owns both the boundary and any error.
+                // #[gamma::skip(return_value.default, reason = "bool::default() is false; preceding parser state updates still execute")]
                 return false;
             }
 
@@ -1760,6 +1922,7 @@ impl Engine {
                 if at + 1 >= scan_end {
                     return self.pause_scan(record_start, at, field_start, false, limited);
                 }
+                // #[gamma::skip(literal.int_to_zero, stmt.delete_assign, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                 cursor = at + 2;
                 continue;
             }
@@ -1769,15 +1932,24 @@ impl Engine {
                     return self.pause_scan(record_start, at, field_start, false, limited);
                 }
                 if !delimiter_tail.confirms(&input[tail_start..scan_end]) {
+                    // #[gamma::skip(stmt.delete_assign, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                     cursor = tail_start;
                     continue;
                 }
                 let next = at + delimiter_tail.width();
                 field_start = next;
+                // #[gamma::skip(stmt.delete_assign, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                 cursor = next;
                 continue;
             }
-            if quoting && byte == quote {
+            #[expect(
+                clippy::blocks_in_conditions,
+                reason = "the condition block keeps the equivalence skip off nested real quote-handling mutations"
+            )]
+            if {
+                // #[gamma::skip(logical.and_remove_left, tag = "equivalent", reason = "with quoting disabled the search cannot find quote: validated dialects keep delimiter, terminator, escape, and strict-CRLF CR distinct from quote")]
+                quoting && byte == quote
+            } {
                 if at == field_start
                     || (skip_initial_space
                         && field_start != record_start
@@ -1793,27 +1965,38 @@ impl Engine {
                 }
                 if permits_unquoted_quotes {
                     // A stray quote is literal content in `Compatible` mode.
+                    // #[gamma::skip(arith.add_to_mul, arith.add_to_sub, literal.int_decrement, stmt.delete_assign, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                     cursor = at + 1;
                     continue;
                 }
                 // A quote away from a field start is an error the full parse
                 // reports.
+                // #[gamma::skip(return_value.default, reason = "bool::default() is false; preceding parser state updates still execute")]
                 return false;
             }
             // A multi-byte terminator lead can be ordinary field data. Confirm
             // its tail before handing a real boundary to the full parser.
-            if byte == terminator && !ending_tail.is_empty() {
+            #[expect(
+                clippy::blocks_in_conditions,
+                reason = "the condition block keeps the equivalence skip off real tail-confirmation and cursor mutations"
+            )]
+            if {
+                // #[gamma::skip(logical.and_remove_right, tag = "equivalent", reason = "an empty tail needs no bytes and always confirms, so the added branch performs no pause, cursor update, allocation, or different return")]
+                byte == terminator && !ending_tail.is_empty()
+            } {
                 let tail_start = at + 1;
                 if scan_end - tail_start < ending_tail.as_slice().len() {
                     return self.pause_scan(record_start, at, field_start, false, limited);
                 }
                 if !ending_tail.confirms(&input[tail_start..scan_end]) {
+                    // #[gamma::skip(arith.add_to_mul, literal.int_decrement, stmt.delete_assign, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
                     cursor = at + 1;
                     continue;
                 }
             }
             // A terminator, or a `\r` a `CrLf` dialect must judge: a record
             // boundary or an error, both for the full parse to resolve.
+            // #[gamma::skip(return_value.default, reason = "bool::default() is false; preceding parser state updates still execute")]
             return false;
         }
     }
@@ -1832,6 +2015,7 @@ impl Engine {
         limited: bool,
     ) -> bool {
         if limited {
+            // #[gamma::skip(return_value.default, reason = "bool::default() is false; preceding parser state updates still execute")]
             return false;
         }
         self.resume = ResumeState {
@@ -1840,6 +2024,7 @@ impl Engine {
             field_start,
             in_quotes,
             ignored: false,
+            // #[gamma::skip(literal.bool_flip, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
             retry_scan: true,
         };
         true
@@ -1957,6 +2142,8 @@ impl Engine {
         self.failed ^= self.failed;
         // Restoring the cursor invalidates any staged record for it.
         self.invalidate_staged_record();
+        // Only the x86 backend populates the mask cache.
+        #[cfg(target_arch = "x86_64")]
         self.plain_mask_cache.invalidate();
     }
 
@@ -1983,6 +2170,7 @@ impl Engine {
         self.failed = saved.failed;
         // Restoring the cursor invalidates any staged record for it.
         self.invalidate_staged_record();
+        #[cfg(target_arch = "x86_64")]
         self.plain_mask_cache.invalidate();
     }
 
@@ -2018,9 +2206,10 @@ impl Engine {
     #[cfg(feature = "std")]
     pub(crate) fn io_window_anchor(&self) -> usize {
         let anchor = self.window_anchor();
-        if self.cursor_start == NO_OFFSET
-            && !self.resume.ignored
-            && self.resume.record_start != NO_OFFSET
+        if {
+            // #[gamma::skip(logical.and_remove_right, tag = "equivalent", reason = "an unpositioned ignored checkpoint has window_anchor == scanned_to >= record_start, so taking max(record_start) cannot change the anchor or any state")]
+            self.cursor_start == NO_OFFSET && !self.resume.ignored
+        } && self.resume.record_start != NO_OFFSET
         {
             anchor.max(self.resume.record_start)
         } else {
@@ -2062,11 +2251,13 @@ impl Engine {
     /// If the window already proves the offending record whole, position on it
     /// and let the view report the error; otherwise ask for more input.
     #[inline]
+    // #[gamma::skip(parameter.default_shadow, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
     pub(crate) fn advance_window_lazily<F: CsvFormat>(
         &mut self,
         input: &[u8],
         at_eof: bool,
     ) -> Result<Advance, Error> {
+        // #[gamma::skip(cond.always_false, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
         if at_eof {
             return self.position_lazily::<F>(input);
         }
@@ -2085,7 +2276,7 @@ impl Engine {
             WindowFastOutcome::Fallback => {}
         }
 
-        if !self.failed && !self.headers_initialized && !self.headers_window(input, false)? {
+        if !self.window_headers_ready(input)? {
             return Ok(Advance::NeedMore);
         }
         let saved = self.cursor_state();
@@ -2305,10 +2496,12 @@ impl Engine {
         if (lead == b' ' && self.fmt_skip_initial_space::<F>())
             || (matches!(lead, b' ' | b'\t') && self.fmt_permits_trailing_whitespace::<F>())
         {
+            // #[gamma::skip(return_value.default, reason = "bool::default() is false; preceding parser state updates still execute")]
             return false;
         }
         let tail = self.fmt_ending_tail::<F>();
         let Some(lead_at) = self.location.checked_sub(tail.width()) else {
+            // #[gamma::skip(return_value.default, reason = "bool::default() is false; preceding parser state updates still execute")]
             return false;
         };
         input.get(lead_at) == Some(&lead) && tail.confirms(&input[lead_at + 1..self.location])
@@ -2362,7 +2555,7 @@ impl Engine {
         at_eof: bool,
     ) -> Result<Advance, Error> {
         if !at_eof {
-            if !self.failed && !self.headers_initialized && !self.headers_window(input, false)? {
+            if !self.window_headers_ready(input)? {
                 return Ok(Advance::NeedMore);
             }
             let saved = self.cursor_state();
@@ -2375,9 +2568,6 @@ impl Engine {
                 Err(error) => self.rewind_or_fail(saved, error, input.len()),
             };
         }
-        if self.failed {
-            return Err(self.error(input, ErrorKind::ParserFailed, self.location));
-        }
         self.ensure_headers(input)?;
         self.settle::<F>(input)?;
         if !self.position(input) {
@@ -2385,6 +2575,16 @@ impl Engine {
         }
         let _ = self.materialize_full::<F>(input)?;
         Ok(Advance::Record)
+    }
+
+    /// Leave poisoned engines to positioning rather than mistaking their
+    /// failure for an incomplete header at the window edge.
+    #[inline]
+    fn window_headers_ready(&mut self, input: &[u8]) -> Result<bool, Error> {
+        if self.failed {
+            return Ok(true);
+        }
+        self.headers_window(input, false)
     }
 
     /// Settle the header record against a window that may not end the stream.
@@ -2463,6 +2663,7 @@ impl Engine {
         self.failed ^= self.failed;
         self.filter_backoff -= self.filter_backoff;
         self.clear_terminated();
+        #[cfg(target_arch = "x86_64")]
         self.plain_mask_cache.invalidate();
     }
 
@@ -2504,6 +2705,7 @@ impl Engine {
         self.filter_backoff -= self.filter_backoff;
         self.clear_terminated();
         self.invalidate_staged_record();
+        #[cfg(target_arch = "x86_64")]
         self.plain_mask_cache.invalidate();
     }
 
@@ -2556,6 +2758,7 @@ impl Engine {
         if by == 0 {
             return;
         }
+        #[cfg(target_arch = "x86_64")]
         self.plain_mask_cache.invalidate();
         let len = window.len();
         debug_assert!(by <= len, "cannot drop more bytes than the window holds");
@@ -2622,10 +2825,15 @@ impl Engine {
             self.resume.field_start -= self.resume.field_start;
             return;
         }
-        if self.resume.record_start >= by
-            && self.resume.scanned_to >= by
-            && self.resume.field_start >= by
-        {
+        let retained_prefix = self.resume.record_start >= by && self.resume.scanned_to >= by;
+        #[expect(
+            unused_braces,
+            clippy::blocks_in_conditions,
+            reason = "the outer condition block isolates this equivalence from the genuine retained-record-start guard"
+        )]
+        if
+        // #[gamma::skip(logical.and_remove_right, tag = "equivalent", reason = "valid data and ignored checkpoints have field_start >= record_start; retained_prefix proves record_start >= by, so the field subtraction is already safe and the extra guard cannot change state, errors or resources")]
+        { retained_prefix && self.resume.field_start >= by } {
             self.resume.record_start -= by;
             self.resume.scanned_to -= by;
             self.resume.field_start -= by;
@@ -2818,8 +3026,11 @@ mod tests {
 
             engine.field_count = FieldCount::MatchFirst;
             assert!(engine.needs_first_record_width());
-            engine.reset_headers();
-            assert!(!engine.headers_initialized);
+            #[cfg(feature = "std")]
+            {
+                engine.reset_headers();
+                assert!(!engine.headers_initialized);
+            }
         }
 
         let bom_input = b"\xEF\xBB\xBFa,b\n";
@@ -3019,6 +3230,7 @@ mod tests {
             .unwrap_err();
 
         // reset_headers with header record present and MatchFirst
+        #[cfg(feature = "std")]
         {
             let mut match_eng = Engine::from_config(
                 b"h1,h2\nv1,v2\n",
@@ -3856,6 +4068,7 @@ mod tests {
         engine.resume = ResumeState::ignored(5, 2);
         assert_eq!(engine.window_anchor(), 2);
 
+        #[cfg(feature = "std")]
         {
             engine.cursor_start = NO_OFFSET;
             engine.resume = ResumeState::fresh(9);

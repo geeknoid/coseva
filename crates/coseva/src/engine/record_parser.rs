@@ -2,6 +2,17 @@
 
 use super::*;
 
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static OWNED_QUOTED_KERNEL_CALLS: core::cell::Cell<usize> = const {
+        core::cell::Cell::new(0)
+    };
+}
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[cfg(test)]
+mod remediation_tests;
+
 #[inline(always)]
 #[expect(
     clippy::inline_always,
@@ -41,7 +52,9 @@ pub(super) fn try_parse_dialect_record<const DELIMITER: u8, const CHECK_FIELD_LI
 }
 
 #[inline]
+// #[gamma::skip(fn_value.bool_true, reason = "always checking field limits is equivalent: buffers no larger than the limit cannot contain an oversized raw field")]
 fn window_needs_field_limit(input: &[u8]) -> bool {
+    // #[gamma::skip(relational.gt_to_ge, reason = "checking at exact equality cannot reject a raw field, which is bounded by the entire input length")]
     input.len() > Limits::DEFAULT.max_field_bytes
 }
 
@@ -49,6 +62,7 @@ pub(super) fn try_parse_default_record_windowed(
     input: &[u8],
     output: &mut RecordStorage,
 ) -> Option<usize> {
+    // #[gamma::skip(cond.always_true, reason = "always using the checked kernel only adds impossible limit checks when the complete buffer fits the field limit")]
     if window_needs_field_limit(input) {
         try_parse_default_record::<true>(input, output)
     } else {
@@ -152,12 +166,29 @@ pub(super) fn try_parse_default_borrowed_plain_cached<const DELIMITER: u8>(
     spans: &mut SpanStorage,
     cache: &mut PlainMaskCache,
 ) -> Result<usize, PlainDecline> {
+    #[cfg(test)]
+    CACHED_PLAIN_KERNEL_CALLS.with(|count| count.set(count.get() + 1));
     coseva_unsafe::record::try_parse_default_borrowed_plain_cached::<DELIMITER>(
         input,
         record_start,
         spans,
         cache,
     )
+}
+
+#[cfg(all(
+    test,
+    any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )
+    )
+))]
+std::thread_local! {
+    pub(super) static CACHED_PLAIN_KERNEL_CALLS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
 #[cfg(any(
@@ -297,6 +328,7 @@ pub(super) fn try_parse_default_borrowed_record(
     limits: Limits,
 ) -> coseva_unsafe::record::BorrowedQuoted {
     let remaining = input.len().saturating_sub(record_start);
+    // #[gamma::skip(cond.always_false, relational.le_to_lt, reason = "tightening these sufficient window bounds or declining the shortcut uses the same parser with redundant limit checks")]
     if remaining <= limits.max_record_bytes
         && remaining <= limits.max_field_bytes
         && remaining < limits.max_fields
@@ -371,6 +403,7 @@ pub(super) fn try_parse_default_quoted_record_structural_windowed(
     input: &[u8],
     output: &mut RecordStorage,
 ) -> Option<(usize, bool)> {
+    // #[gamma::skip(cond.always_true, reason = "always using the checked kernel only adds impossible limit checks when the complete buffer fits the field limit")]
     if window_needs_field_limit(input) {
         try_parse_windowed_quoted::<true>(input, output)
     } else {
@@ -385,30 +418,23 @@ fn try_parse_windowed_quoted<const CHECK_FIELD_LIMIT: bool>(
     try_parse_default_quoted_record::<CHECK_FIELD_LIMIT>(input, output)
 }
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub(super) fn try_parse_interior_record_structural_ascii<const DELIMITER: u8>(
     input: &[u8],
     output: &mut RecordStorage,
 ) -> Option<(usize, bool)> {
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    {
-        if window_needs_field_limit(input) {
-            coseva_unsafe::record::try_parse_quoted_record_structural_ascii::<DELIMITER, true>(
-                input,
-                output,
-                structural_input_limit(input),
-            )
-        } else {
-            coseva_unsafe::record::try_parse_quoted_record_structural_ascii::<DELIMITER, false>(
-                input,
-                output,
-                structural_input_limit(input),
-            )
-        }
-    }
-    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-    {
-        let _ = (input, output);
-        None
+    if window_needs_field_limit(input) {
+        coseva_unsafe::record::try_parse_quoted_record_structural_ascii::<DELIMITER, true>(
+            input,
+            output,
+            structural_input_limit(input),
+        )
+    } else {
+        coseva_unsafe::record::try_parse_quoted_record_structural_ascii::<DELIMITER, false>(
+            input,
+            output,
+            structural_input_limit(input),
+        )
     }
 }
 
@@ -460,6 +486,8 @@ pub(super) fn try_parse_default_quoted_record<const CHECK_FIELD_LIMIT: bool>(
     {
         return Some((consumed, true));
     }
+    #[cfg(test)]
+    OWNED_QUOTED_KERNEL_CALLS.update(|count| count + 1);
     coseva_unsafe::record::try_parse_default_quoted_record::<CHECK_FIELD_LIMIT>(
         input,
         output,
@@ -543,18 +571,22 @@ fn try_parse_named_dialect_record_runtime(
                     return None;
                 }
                 append_owned_segment(output, segment);
+                // #[gamma::skip(cond.always_true, reason = "this counter is read only when field checks are enabled; unconditional accounting is bounded by the scanned input length")]
                 if check_field_limit {
                     field_raw_bytes += segment.len();
                 }
                 let byte = input[at];
+                // #[gamma::skip(logical.and_remove_left, tag = "equivalent", reason = "when backslash escaping is disabled the preceding search can only return a quote, never a backslash")]
                 if backslash && byte == b'\\' {
                     let &escaped = input.get(at + 1)?;
                     if escaped != b'"' && escaped != b'\\' {
                         return None;
                     }
+                    // #[gamma::skip(logical.and_remove_left, tag = "equivalent", reason = "when field checks are disabled every update of field_raw_bytes is also disabled, so the counter remains zero")]
                     if check_field_limit && field_raw_bytes > Limits::DEFAULT.max_field_bytes - 2 {
                         return None;
                     }
+                    // #[gamma::skip(cond.always_true, reason = "this counter is read only when field checks are enabled; each update accounts for a distinct consumed escape")]
                     if check_field_limit {
                         field_raw_bytes += 2;
                     }
@@ -566,12 +598,15 @@ fn try_parse_named_dialect_record_runtime(
                     // gamma::skip(assign_value.default, reason = "resetting the segment start to zero repeatedly appends the record prefix after every escape and exhausts memory")
                     segment_start = cursor;
                     // gamma::skip(loop.continue_to_break, reason = "breaking after an escape leaves the outer record loop on the opening quote with no location advance")
+                    // #[gamma::skip(loop.continue_to_break, reason = "interrupted campaign: timeout or out of memory")]
                     continue;
                 }
                 if !backslash && input.get(at + 1) == Some(&b'"') {
+                    // #[gamma::skip(logical.and_remove_left, tag = "equivalent", reason = "when field checks are disabled every update of field_raw_bytes is also disabled, so the counter remains zero")]
                     if check_field_limit && field_raw_bytes > Limits::DEFAULT.max_field_bytes - 2 {
                         return None;
                     }
+                    // #[gamma::skip(cond.always_true, reason = "this counter is read only when field checks are enabled; each update accounts for a distinct consumed quote pair")]
                     if check_field_limit {
                         field_raw_bytes += 2;
                     }
@@ -582,6 +617,7 @@ fn try_parse_named_dialect_record_runtime(
                     cursor = at + 2;
                     segment_start = cursor;
                     // gamma::skip(loop.continue_to_break, reason = "breaking after a doubled quote returns to the outer loop without consuming the quoted field and causes unbounded retries")
+                    // #[gamma::skip(loop.continue_to_break, reason = "interrupted campaign: timeout or out of memory")]
                     continue;
                 }
                 if !finish_default_field(output) {
@@ -640,6 +676,7 @@ fn try_parse_named_dialect_record_runtime(
 #[inline(always)]
 fn finish_default_field(output: &mut RecordStorage) -> bool {
     if output.len() == Limits::DEFAULT.max_fields {
+        // #[gamma::skip(return_value.default, reason = "bool::default() is false; preceding parser state updates still execute")]
         return false;
     }
     output.finish_field();

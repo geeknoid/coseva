@@ -22,6 +22,14 @@ use crate::stream::adapters::IoReader;
 use crate::stream::record_writer::{PendingRecord, RecordWriter, WriterChunks};
 use crate::text_record::TextRecord;
 
+#[cfg(test)]
+std::thread_local! {
+    static PENDING_VIEW_REPACKS: core::cell::Cell<usize> = const {
+        core::cell::Cell::new(0)
+    };
+    static APPEND_SCAN_CAPACITY: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
 /// Streaming CSV writer over any [`Write`] destination.
 ///
 /// `IoWriter` wraps [`RecordWriter`] and writes full output chunks to `W`.
@@ -252,6 +260,7 @@ impl<'m, W: Write, F: CsvFormat> IoWriter<'m, W, F> {
     {
         self.prepare_write()?;
         for chunk in push(&mut self.writer)? {
+            // #[gamma::skip(try.propagate_to_unwrap, reason = "WriterChunks::next yields only Some(Ok(chunk)) or None; an Err item cannot reach this site")]
             enqueue_pending(&mut self.pending, &mut self.pending_buf, chunk?);
         }
         self.drain_pending()
@@ -349,6 +358,7 @@ impl<'m, W: Write, F: CsvFormat> IoWriter<'m, W, F> {
 
     fn prepare_write(&mut self) -> Result<(), Error> {
         self.writer.check_failed()?;
+        // #[gamma::skip(cond.always_true, tag = "equivalent", reason = "draining an empty pending view enters no write loop, performs no I/O or allocation, and returns Ok")]
         if !self.pending.is_empty() {
             self.drain_pending()?;
         }
@@ -373,6 +383,8 @@ fn enqueue_pending(pending: &mut BytesView, pending_buf: &mut BytesBuf, chunk: B
         return;
     }
     let existing = mem::take(pending);
+    #[cfg(test)]
+    PENDING_VIEW_REPACKS.with(|count| count.set(count.get() + 1));
     pending_buf.put_bytes(existing);
     pending_buf.put_bytes(chunk);
     let len = pending_buf.len();
@@ -396,6 +408,7 @@ fn write_pending<W: Write>(output: &mut W, pending: &mut BytesView) -> Result<()
                 let advance = written.min(slice.len());
                 pending.advance(advance);
             }
+            // #[gamma::skip(match_guard.always_true, match_guard.negate, relational.eq_to_ne, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-11")]
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => return Err(Error::io(error, Location::UNKNOWN)),
         }
@@ -459,6 +472,7 @@ impl<W: Write, F: CsvFormat> PendingIoRecord<'_, '_, W, F> {
     pub fn finish(self) -> Result<(), Error> {
         let chunks = self.pending.finish()?;
         for chunk in chunks {
+            // #[gamma::skip(try.propagate_to_unwrap, reason = "WriterChunks::next yields only Some(Ok(chunk)) or None; an Err item cannot reach this site")]
             enqueue_pending(self.pending_bytes, self.pending_buf, chunk?);
         }
         write_pending(self.output, self.pending_bytes)
@@ -590,7 +604,6 @@ impl<'m, F: StaticFormat> IoWriter<'m, File, F> {
         memory: &'m (dyn Memory + Sync),
     ) -> Result<Self, Error> {
         let format = validated::<F>();
-        format.validate()?;
         let file = File::create(path).map_err(|error| Error::io(error, Location::START))?;
         Self::build(file, format, options, memory)
     }
@@ -655,7 +668,11 @@ fn document_state_for<S: Read + Seek>(
 
     let unterminated = || Error::new(ErrorKind::UnterminatedRecord, Location::UNKNOWN);
     let tail = dialect.ending_tail();
-    let mut expected = [0; Tail::MAX + 2];
+    let mut expected = [
+        // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "every byte in the compared expected prefix is overwritten by CR, the terminator and the configured tail")]
+        0;
+        Tail::MAX + 2
+    ];
     expected[0] = b'\r';
     expected[1] = dialect.record_ending.byte();
     expected[2..2 + tail.as_slice().len()].copy_from_slice(tail.as_slice());
@@ -665,7 +682,11 @@ fn document_state_for<S: Read + Seek>(
     if len.cmp(&(BOM.len() as u64)) == Ordering::Equal {
         file.seek(SeekFrom::Start(0))
             .map_err(|error| Error::io(error, Location::START))?;
-        let mut head = [0; BOM.len()];
+        let mut head = [
+            // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "read_exact overwrites every compared BOM byte or returns before comparison")]
+            0;
+            BOM.len()
+        ];
         file.read_exact(&mut head)
             .map_err(|error| Error::io(error, Location::START))?;
         if head == BOM {
@@ -679,7 +700,11 @@ fn document_state_for<S: Read + Seek>(
 
     file.seek(SeekFrom::Start(len - needed as u64))
         .map_err(|error| Error::io(error, Location::UNKNOWN))?;
-    let mut tail_bytes = [0; Tail::MAX + 2];
+    let mut tail_bytes = [
+        // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "read_exact overwrites the entire needed prefix or returns before any tail comparison")]
+        0;
+        Tail::MAX + 2
+    ];
     file.read_exact(&mut tail_bytes[..needed])
         .map_err(|error| Error::io(error, Location::UNKNOWN))?;
     if tail_bytes[..needed] != *expected {
@@ -701,16 +726,24 @@ fn ends_between_records<S: Read + Seek>(
         .by_ref()
         .take(len.saturating_sub(1))
         .chain(end.as_slice());
-    let buf_cap = usize::try_from(len)
-        .unwrap_or(APPEND_SCAN_BUFFER_BYTES)
-        .saturating_add(64)
-        .clamp(256, APPEND_SCAN_BUFFER_BYTES);
-    let options = ParseOptions::new()
-        .headers(Headers::None)
-        .buffer_capacity(buf_cap);
+    let options = append_scan_options(len);
     let format = format.read_bom(ReadBom::Detect);
+    // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "append already validated this format; Detect BOM preserves validity, and append_scan_options always supplies a positive capacity no greater than 65536")]
     let reader = IoReader::<_, Dynamic>::with_options(source, format, options)?;
+    #[cfg(test)]
+    APPEND_SCAN_CAPACITY.set(reader.window_capacity());
     inspect_existing_records(reader, len)
+}
+
+fn append_scan_options(len: u64) -> ParseOptions {
+    #[cfg(target_pointer_width = "64")]
+    let len = usize::try_from(len).unwrap_or_default();
+    #[cfg(not(target_pointer_width = "64"))]
+    let len = usize::try_from(len).unwrap_or(APPEND_SCAN_BUFFER_BYTES);
+    let buf_cap = len.saturating_add(64).clamp(256, APPEND_SCAN_BUFFER_BYTES);
+    ParseOptions::new()
+        .headers(Headers::None)
+        .buffer_capacity(buf_cap)
 }
 
 fn inspect_existing_records<R: Read, F: CsvFormat>(
@@ -744,8 +777,13 @@ fn field_start_byte(dialect: Dialect) -> u8 {
     let escape = match dialect.escape {
         Escape::DoubleQuote => None,
         Escape::Backslash(byte) | Escape::Unquoted(byte) => Some(byte),
-        Escape::Mysql => Some(b'\\'),
+        // #[gamma::skip(option.some_to_none, reason = "the Mysql escape is backslash, outside the lowercase a..=z candidate range")]
+        Escape::Mysql => Some(
+            // #[gamma::skip(literal.byte_to_distinct, literal.byte_to_nul, tag = "equivalent", reason = "backslash, the generated x replacement, and NUL are all outside a..=e; the other four structural exclusions guarantee the selected lowercase byte lies in a..=e")]
+            b'\\',
+        ),
     };
+    // #[gamma::skip(collection.reverse_array, reason = "this array is used only for contains membership; reversing it cannot change the selected byte")]
     let structural = [
         Some(dialect.delimiter),
         Some(dialect.quote),
@@ -753,7 +791,119 @@ fn field_start_byte(dialect: Dialect) -> u8 {
         escape,
         dialect.comment,
     ];
-    (b'a'..=b'z')
-        .find(|byte| !structural.contains(&Some(*byte)))
-        .unwrap_or(b'a')
+    // #[gamma::skip(range.inclusive_to_exclusive, reason = "five structural exclusions leave at least one of a..=f available, so z is never reached")]
+    let candidate = (b'a'
+        ..=
+        // #[gamma::skip(literal.byte_to_distinct, tag = "equivalent", reason = "at most five structural exclusions place the first free lowercase byte at or below f, so an upper bound of x selects the same byte")]
+        b'z')
+        .find(|byte| !structural.contains(&Some(*byte)));
+    // #[gamma::skip(fallback.unwrap_or_to_default, literal.byte_to_distinct, literal.byte_to_nul, tag = "equivalent", reason = "26 lowercase candidates and at most five exclusions guarantee Some; this fallback is unreachable")]
+    candidate.unwrap_or(b'a')
+}
+
+#[cfg(test)]
+#[path = "io_writer_tests.rs"]
+mod remediation_tests;
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    struct FaultySource {
+        input: Cursor<Vec<u8>>,
+        seek_calls: usize,
+        read_calls: usize,
+        fail_seek: Option<usize>,
+        fail_read: Option<usize>,
+        reported_len: Option<u64>,
+    }
+
+    impl FaultySource {
+        fn new(input: &[u8]) -> Self {
+            Self {
+                input: Cursor::new(input.to_vec()),
+                seek_calls: 0,
+                read_calls: 0,
+                fail_seek: None,
+                fail_read: None,
+                reported_len: None,
+            }
+        }
+    }
+
+    impl Read for FaultySource {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let call = self.read_calls;
+            self.read_calls += 1;
+            if self.fail_read == Some(call) {
+                return Err(io::Error::other("injected read failure"));
+            }
+            self.input.read(buf)
+        }
+    }
+
+    impl Seek for FaultySource {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            let call = self.seek_calls;
+            self.seek_calls += 1;
+            if self.fail_seek == Some(call) {
+                return Err(io::Error::other("injected seek failure"));
+            }
+            if pos == SeekFrom::End(0)
+                && let Some(len) = self.reported_len
+            {
+                return Ok(len);
+            }
+            self.input.seek(pos)
+        }
+    }
+
+    #[test]
+    fn append_inspection_propagates_head_tail_and_scan_io_failures() {
+        for (input, fail_seek, fail_read, location) in [
+            (BOM, Some(1), None, Location::START),
+            (BOM, None, Some(0), Location::START),
+            (b"a\n".as_slice(), Some(1), None, Location::UNKNOWN),
+            (b"a\n".as_slice(), None, Some(0), Location::UNKNOWN),
+            (b"a\n".as_slice(), Some(2), None, Location::START),
+        ] {
+            let mut source = FaultySource::new(input);
+            source.fail_seek = fail_seek;
+            source.fail_read = fail_read;
+            let error = document_state_for(&mut source, FormatOptions::CSV)
+                .expect_err("append inspection must return the I/O error");
+            assert_eq!(error.kind(), ErrorKind::Io(io::ErrorKind::Other));
+            assert_eq!(error.location(), location);
+        }
+    }
+
+    #[test]
+    fn append_inspection_rejects_an_unrepresentable_file_length() {
+        let mut source = FaultySource::new(b"");
+        source.reported_len = Some(u64::MAX);
+        let error = document_state_for(&mut source, FormatOptions::CSV)
+            .expect_err("length plus lookahead cannot fit");
+        assert_eq!(error.kind(), ErrorKind::LocationOverflow);
+        assert_eq!(source.seek_calls, 1);
+        assert_eq!(source.read_calls, 0);
+    }
+
+    #[test]
+    #[cfg(feature = "multibyte")]
+    fn append_inspection_requires_the_complete_multibyte_ending() {
+        let format = FormatOptions::CSV.record_ending_sequence(b"<E>;");
+        for input in [b"value<E>;".as_slice(), b"<E>;"] {
+            assert!(matches!(
+                document_state_for(&mut Cursor::new(input), format).expect("record boundary"),
+                DocumentState::Started(_)
+            ));
+        }
+        for input in [b"value<x>;".as_slice(), b"value<Ex;", b">;", b"value<E>"] {
+            let error = document_state_for(&mut Cursor::new(input), format)
+                .expect_err("not a complete record ending");
+            assert_eq!(error.kind(), ErrorKind::UnterminatedRecord);
+        }
+    }
 }

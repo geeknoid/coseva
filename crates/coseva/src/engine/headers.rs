@@ -1,6 +1,9 @@
 //! Header discovery, lookup, and typed-mapping caching.
 
 use super::*;
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[cfg(test)]
+mod remediation_tests;
 use crate::line::rebase_record;
 #[cfg(all(not(feature = "std"), not(test)))]
 use alloc::string::String;
@@ -54,6 +57,7 @@ impl Engine {
             } else {
                 let line_end = find1(
                     self.dialect.record_ending.byte(),
+                    // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "a terminator newly included at index 4096 returns 4096, exactly the existing no-match fallback")]
                     &input[..input.len().min(4096)],
                 )
                 .unwrap_or_else(|| input.len().min(4096));
@@ -286,6 +290,7 @@ impl Engine {
         aliases: FieldAliases,
     ) -> Option<TypedMapping> {
         match &self.typed_mapping {
+            // #[gamma::skip(match_guard.always_false, tag = "equivalent", reason = "identical static slices also compare equal in recache_typed_mapping, which rewrites identical references and clones the same mapping")]
             Some((cached_names, cached_aliases, mapping))
                 if Self::cached_identity_matches(cached_names, cached_aliases, names, aliases) =>
             {
@@ -763,6 +768,10 @@ mod tests {
         above
             .compute_typed_mapping(numbered_names(1), &[])
             .expect("one name across 1025 headers resolves");
+        assert!(!above.header_lookup_ready);
+        above
+            .compute_typed_mapping(numbered_names(2), &[])
+            .expect("two names across 1025 headers resolve without an index");
         assert!(!above.header_lookup_ready);
         above
             .compute_typed_mapping(numbered_names(3), &[])

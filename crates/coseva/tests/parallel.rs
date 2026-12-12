@@ -25,6 +25,166 @@ use coseva::parallel::ParallelParser;
 use coseva::stream::adapters::SliceReader;
 use coseva::{ByteRecord, Error};
 
+#[test]
+fn collection_and_batches_return_document_preparation_errors() {
+    use coseva::ErrorKind;
+    use coseva::config::ReadBom;
+
+    for threads in [1, 2] {
+        let parser = ParallelParser::builder_with_options(
+            FormatOptions::CSV.read_bom(ReadBom::Reject),
+            ParseOptions::new().headers(Headers::None),
+        )
+        .threads(threads)
+        .parallel_threshold(0)
+        .build()
+        .expect("valid parallel configuration");
+        let input = b"\xef\xbb\xbfvalue\n";
+        assert_eq!(
+            parser
+                .byte_records(input)
+                .expect_err("BOM is rejected")
+                .kind(),
+            ErrorKind::RejectedBom
+        );
+        let mut delivered = false;
+        let result: Result<(), Error> = parser.for_each_batch(input, |_| {
+            delivered = true;
+            Ok(())
+        });
+        assert_eq!(
+            result.expect_err("BOM is rejected").kind(),
+            ErrorKind::RejectedBom
+        );
+        assert!(!delivered);
+    }
+}
+
+#[test]
+fn all_entry_points_preserve_preparation_and_serial_parse_errors() {
+    use coseva::ErrorKind;
+    use coseva::config::ReadBom;
+
+    for threads in [1, 2] {
+        for (input, format, options, expected) in [
+            (
+                b"\xef\xbb\xbfvalue\n".as_slice(),
+                FormatOptions::CSV.read_bom(ReadBom::Reject),
+                ParseOptions::new().headers(Headers::None),
+                ErrorKind::RejectedBom,
+            ),
+            (
+                b"\"bad\"x\n",
+                FormatOptions::CSV,
+                ParseOptions::new(),
+                ErrorKind::UnexpectedByteAfterQuote(b'x'),
+            ),
+            (
+                b"ba\"d\n",
+                FormatOptions::CSV,
+                ParseOptions::new()
+                    .headers(Headers::None)
+                    .field_count(FieldCount::MatchFirst),
+                ErrorKind::UnexpectedQuote,
+            ),
+            (
+                b"ok\nba\"d\n",
+                FormatOptions::CSV,
+                ParseOptions::new()
+                    .headers(Headers::None)
+                    .field_count(FieldCount::Flexible),
+                ErrorKind::UnexpectedQuote,
+            ),
+            (
+                b"\"bad\n",
+                FormatOptions::CSV,
+                ParseOptions::new()
+                    .headers(Headers::None)
+                    .field_count(FieldCount::MatchFirst),
+                ErrorKind::UnterminatedQuotedField,
+            ),
+            (
+                b"ok\n\"bad\n",
+                FormatOptions::CSV,
+                ParseOptions::new()
+                    .headers(Headers::None)
+                    .field_count(FieldCount::Flexible),
+                ErrorKind::UnterminatedQuotedField,
+            ),
+        ] {
+            let parser = ParallelParser::builder_with_options(format, options)
+                .threads(threads)
+                .parallel_threshold(0)
+                .build()
+                .unwrap();
+            assert_eq!(parser.byte_records(input).unwrap_err().kind(), expected);
+            assert_eq!(
+                parser
+                    .for_each_batch(input, |_| Ok::<(), Error>(()))
+                    .unwrap_err()
+                    .kind(),
+                expected
+            );
+            assert_eq!(
+                parser
+                    .for_each_record(input, |_| Ok::<(), Error>(()))
+                    .unwrap_err()
+                    .kind(),
+                expected
+            );
+            assert_eq!(
+                parser
+                    .fold(input, || (), |(), _| Ok::<(), Error>(()))
+                    .unwrap_err()
+                    .kind(),
+                expected
+            );
+            if matches!(
+                expected,
+                ErrorKind::RejectedBom | ErrorKind::UnexpectedByteAfterQuote(_)
+            ) {
+                assert_eq!(parser.headers(input).unwrap_err().kind(), expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn serial_borrowed_callbacks_return_their_original_error() {
+    let parser = ParallelParser::<Csv>::builder(
+        ParseOptions::new()
+            .headers(Headers::None)
+            .field_count(FieldCount::Flexible),
+    )
+    .threads(1)
+    .build()
+    .unwrap();
+    let input = b"one\ntwo\n";
+    let failure = || Error::from(std::io::Error::other("consumer stopped"));
+    let error = parser
+        .for_each_record(input, |_| Err(failure()))
+        .unwrap_err();
+    assert_eq!(
+        error.kind(),
+        coseva::ErrorKind::Io(std::io::ErrorKind::Other)
+    );
+    assert_eq!(
+        std::error::Error::source(&error).unwrap().to_string(),
+        "consumer stopped"
+    );
+    let error = parser
+        .fold(input, || (), |(), _| Err(failure()))
+        .unwrap_err();
+    assert_eq!(
+        error.kind(),
+        coseva::ErrorKind::Io(std::io::ErrorKind::Other)
+    );
+    assert_eq!(
+        std::error::Error::source(&error).unwrap().to_string(),
+        "consumer stopped"
+    );
+}
+
 /// Every record a serial parse produces, with the positions it assigns.
 fn serial(input: &[u8], format: FormatOptions, options: ParseOptions) -> Vec<ByteRecord> {
     let mut parser =
@@ -1111,14 +1271,19 @@ fn fold_init_and_batch_consumer_preserve_panic_payloads() {
 
 #[test]
 fn builder_rejects_zero_counts() {
-    for builder in [
-        ParallelParser::<Csv>::builder(ParseOptions::new()).threads(0),
-        ParallelParser::<Csv>::builder(ParseOptions::new()).batch_records(0),
+    for (builder, message) in [
+        (
+            ParallelParser::<Csv>::builder(ParseOptions::new()).threads(0),
+            "parallel thread count must be nonzero",
+        ),
+        (
+            ParallelParser::<Csv>::builder(ParseOptions::new()).batch_records(0),
+            "parallel batch size must be nonzero",
+        ),
     ] {
-        assert_eq!(
-            builder.build().expect_err("zero is invalid").kind(),
-            coseva::ErrorKind::Configuration
-        );
+        let error = builder.build().expect_err("zero is invalid");
+        assert_eq!(error.kind(), coseva::ErrorKind::Configuration);
+        assert_eq!(error.to_string(), message);
     }
 }
 

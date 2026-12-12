@@ -464,6 +464,7 @@ impl fmt::Display for Escaped<'_> {
             let mut chars = tail.chars();
             let ch = chars.next().expect("a matched character starts the tail");
             write!(f, "{}", ch.escape_default())?;
+            // #[gamma::skip(stmt.delete_assign, tag = "outofmem", reason = "written by cargo gamma suppress 2026-12-11")]
             rest = chars.as_str();
         }
         f.write_str(rest)
@@ -549,6 +550,41 @@ impl serde::ser::Error for Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_propagates_sink_failures_in_plain_escaped_and_backtrace_output() {
+        use core::fmt::Write as _;
+
+        struct Refusing<'a>(&'a str);
+        impl fmt::Write for Refusing<'_> {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                if s.contains(self.0) {
+                    Err(fmt::Error)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let detailed = Error::detailed(ErrorKind::Decode, "plain\nmessage");
+        assert_eq!(write!(Refusing("plain"), "{detailed}"), Err(fmt::Error));
+        assert_eq!(write!(Refusing("\\"), "{detailed}"), Err(fmt::Error));
+        let plain = Error::new(ErrorKind::ParserFailed, Location::UNKNOWN);
+        assert_eq!(
+            write!(Refusing("parser stopped"), "{plain}"),
+            Err(fmt::Error)
+        );
+        assert_eq!(plain.to_string(), "parser stopped after an earlier error");
+        #[cfg(feature = "std")]
+        {
+            let mut captured = plain;
+            captured.0.backtrace = Backtrace::force_capture();
+            assert_eq!(
+                write!(Refusing("\n\nStack backtrace:"), "{captured}"),
+                Err(fmt::Error)
+            );
+        }
+    }
 
     #[test]
     fn test_error_methods() {

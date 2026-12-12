@@ -11,6 +11,10 @@ use std::sync::OnceLock;
 
 use super::*;
 
+#[cfg(test)]
+#[path = "replacement_tests.rs"]
+mod survivor_tests;
+
 /// How many temporary names to try before giving up, so a directory full of
 /// stale names cannot keep a write looping.
 const TEMPORARY_ATTEMPTS: u32 = 64;
@@ -18,8 +22,15 @@ const TEMPORARY_ATTEMPTS: u32 = 64;
 static SEED_AND_PID: OnceLock<(u64, String)> = OnceLock::new();
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(test)]
+std::thread_local! {
+    static TEMP_NAME_CAPACITIES: core::cell::Cell<Option<(usize, usize)>> =
+        const { core::cell::Cell::new(None) };
+}
+
 fn seed_and_pid() -> &'static (u64, String) {
     SEED_AND_PID.get_or_init(|| {
+        // #[gamma::skip(literal.int_increment, reason = "the hash input is an arbitrary fixed domain tag under a fresh RandomState, not a required deterministic seed")]
         let seed = RandomState::new().hash_one(0u64);
         (seed, process::id().to_string())
     })
@@ -73,6 +84,27 @@ impl Replacement {
     /// Returns an I/O error when `target` names no file or the temporary file
     /// cannot be created.
     pub(super) fn begin(target: &Path) -> Result<(Self, File), Error> {
+        let (seed, pid) = seed_and_pid();
+        Self::begin_with_counter(target, pid, *seed, &TEMP_COUNTER)
+    }
+
+    fn begin_with_counter(
+        target: &Path,
+        pid: &str,
+        seed: u64,
+        counter: &AtomicU64,
+    ) -> Result<(Self, File), Error> {
+        Self::begin_with_tokens(target, pid, |_| {
+            let seq = counter.fetch_add(1, Ordering::Relaxed);
+            splitmix64(seed.wrapping_add(seq))
+        })
+    }
+
+    fn begin_with_tokens(
+        target: &Path,
+        pid: &str,
+        mut token: impl FnMut(u32) -> u64,
+    ) -> Result<(Self, File), Error> {
         let name = target.file_name().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -80,16 +112,18 @@ impl Replacement {
             )
         })?;
         let directory = target.parent().expect("a file name has a parent path");
-        let (seed, pid) = seed_and_pid();
+        // #[gamma::skip(literal.int_increment, reason = "format_suffix overwrites every returned byte and never exposes the unused buffer suffix")]
         let mut suffix_buf = [0u8; 40];
-        for _ in 0..TEMPORARY_ATTEMPTS {
-            let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let token = splitmix64(seed.wrapping_add(seq));
-            let suffix = format_suffix(&mut suffix_buf, pid, token);
+        for attempt in 0..TEMPORARY_ATTEMPTS {
+            let suffix = format_suffix(&mut suffix_buf, pid, token(attempt));
             let mut temporary = OsString::with_capacity(1 + name.len() + suffix.len());
+            #[cfg(test)]
+            let initial_capacity = temporary.capacity();
             temporary.push(".");
             temporary.push(name);
             temporary.push(suffix);
+            #[cfg(test)]
+            TEMP_NAME_CAPACITIES.set(Some((initial_capacity, temporary.capacity())));
             let temporary = directory.join(temporary);
             let mut options = OpenOptions::new();
             options.read(true).write(true).create_new(true);
@@ -117,44 +151,9 @@ impl Replacement {
 
     #[cfg(test)]
     fn begin_with_names(target: &Path, names: &RandomState) -> Result<(Self, File), Error> {
-        let name = target.file_name().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "an index path must name a file",
-            )
-        })?;
-        let directory = target.parent().expect("a file name has a parent path");
-        for attempt in 0..TEMPORARY_ATTEMPTS {
-            let mut temporary = OsString::from(".");
-            temporary.push(name);
-            temporary.push(format!(
-                ".{}-{:016x}.tmp",
-                process::id(),
-                names.hash_one(attempt)
-            ));
-            let temporary = directory.join(temporary);
-            let mut options = OpenOptions::new();
-            options.read(true).write(true).create_new(true);
-            #[cfg(unix)]
-            options.mode(0o600);
-            match options.open(&temporary) {
-                Ok(file) => {
-                    let replacement = Self {
-                        target: target.to_path_buf(),
-                        temporary,
-                        committed: false,
-                    };
-                    return Ok((replacement, file));
-                }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-        Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "no unused temporary index name",
-        )
-        .into())
+        Self::begin_with_tokens(target, &process::id().to_string(), |attempt| {
+            names.hash_one(attempt)
+        })
     }
 
     /// Sync `file` from [`Self::begin`] to disk and rename it over the target.
@@ -164,10 +163,15 @@ impl Replacement {
     /// Returns an I/O error if syncing or renaming `file` fails. The target
     /// stays unchanged on error.
     pub(super) fn commit(self, file: &File) -> Result<(), Error> {
+        self.commit_with(file, |_| {})
+    }
+
+    fn commit_with(self, file: &File, after_rename: impl FnOnce(&Path)) -> Result<(), Error> {
         let mut replacement = self;
         file.sync_all()?;
         fs::rename(&replacement.temporary, &replacement.target)?;
         replacement.committed = true;
+        after_rename(&replacement.temporary);
         Ok(())
     }
 }

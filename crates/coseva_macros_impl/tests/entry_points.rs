@@ -152,3 +152,53 @@ fn skip_conflict_points_to_the_first_alias() {
     );
     assert_eq!(&source[errors[0].1.clone()], "\"first\"");
 }
+
+#[test]
+fn skip_conflicts_prioritize_rename_before_alias() {
+    let source = r#"struct Row {
+        #[csv(skip, rename = "renamed", alias = "aliased")]
+        value: u32,
+    }"#;
+    let errors = diagnostics(derive_csv_decode(
+        source.parse().expect("valid input"),
+        &parse_quote!(::coseva),
+    ));
+    assert_eq!(errors.len(), 1);
+    assert_eq!(
+        errors[0].0,
+        "`rename` conflicts with `skip`; a skipped field has no CSV column"
+    );
+    assert_eq!(&source[errors[0].1.clone()], "rename");
+}
+
+#[test]
+fn decode_impl_removes_generic_defaults_and_rewrites_inline_lifetime_bounds() {
+    let output = derive_csv_decode(
+        quote! {
+            struct Row<'a, T: 'a = &'a str, const N: usize = 3> {
+                value: &'a str,
+                #[csv(skip)]
+                unused: core::marker::PhantomData<T>,
+            }
+        },
+        &parse_quote!(::coseva),
+    );
+    let file: File = syn::parse2(output).expect("expansion is valid Rust");
+    let Item::Impl(item) = &file.items[0] else {
+        panic!("derive emits an implementation");
+    };
+    let params: Vec<_> = item.generics.params.iter().collect();
+    assert_eq!(params.len(), 3);
+    let syn::GenericParam::Type(param) = params[1] else {
+        panic!("second parameter is a type");
+    };
+    assert!(param.eq_token.is_none());
+    assert!(param.default.is_none());
+    assert_eq!(quote!(#param).to_string(), "T : '__row");
+    let syn::GenericParam::Const(param) = params[2] else {
+        panic!("third parameter is a const");
+    };
+    assert!(param.eq_token.is_none());
+    assert!(param.default.is_none());
+    assert_eq!(quote!(#param).to_string(), "const N : usize");
+}
